@@ -132,6 +132,8 @@ def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
         raise VerificationError("client hello is stale")
     if efp and efp.hex() != me.fingerprint:
         raise VerificationError("client hello addressed to a different server")
+    if trust.mode == "strict" and not trust.is_pinned(client):
+        raise UntrustedPeer("client identity is not pinned")  # cheap reject: no ML-DSA verify
     if not sig.verify(client.sig_pk, body, signature, CH_CTX):
         raise VerificationError("bad client signature")
     trust.check(client, client_name)

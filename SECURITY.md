@@ -31,9 +31,23 @@ author self-review. Treat QPC as experimental until a qualified reviewer has gon
 | A recorded `ClientHello` could be replayed to make the server allocate sessions and evict real ones | **Fixed**: `HelloReplayCache` |
 | Truncated/tampered uploads could produce a "successful" response | **Fixed**: stream ends without final frame; client raises |
 | Frame size > limit silently aborted uploads | **Fixed**: client splits into 1 MiB frames |
+| **API audit:** with `require=False`, plaintext requests could forge the `x-qpc-peer` identity header (auth bypass) | **Fixed**: header scrubbed on every pass-through path |
+| **API audit:** inner method/path/headers were unvalidated (CRLF in values, bad names, `//` paths, header bombs, odd methods) | **Fixed**: strict allow-list validation, 403 on violation |
+| **API audit:** anonymous (`allow_unknown_clients`) servers pinned and persisted every stranger's key (disk/memory growth) | **Fixed**: new `open` trust mode records nothing |
+| **API audit:** one valid peer could churn handshakes and evict other peers' sessions | **Fixed**: per-peer session cap evicts only that peer's own |
+| **API audit:** unknown identities cost a full signature verification before being rejected | **Fixed**: strict mode rejects unpinned callers before verifying |
+| **API audit:** unlimited concurrent requests/WebSockets per peer; unbounded WebSocket queue and message size | **Fixed**: `max_inflight_per_peer` (429), bounded queue, `max_ws_message` |
+| **API audit (example app):** `transfer_funds` accepted negative amounts and malformed JSON | **Fixed**: strict input validation |
 | Error responses distinguish 401 (unknown session) from 403 (bad record) | Accepted: needed for session recovery; reveals only that a session id does not exist |
 | Pure-Python ML-KEM/ML-DSA are not constant-time | Mitigated by liboqs backend; fallback documented |
 | Python cannot zeroize key material | Open (language limitation) |
+
+### API-security checklist (OWASP API Top 10 mapping)
+Broken object/function-level authz: app's job, QPC supplies a verified `x-qpc-peer` (never forgeable now) ·
+Broken authentication: hybrid-signed handshake, pinning, replay caches · Unrestricted resource consumption: body/upload/header/ws caps,
+per-peer limits, cheap pre-auth rejects (no global rate limiter yet: put one in front, e.g. per IP) ·
+Security misconfiguration: servers refuse TOFU unless explicitly allowed; plaintext gets 426 · SSRF/injection: inner request is validated, never used to build outbound URLs.
+Not covered: per-IP rate limiting, audit logging, key rotation/revocation workflow, mTLS-style cert lifecycle.
 
 ## Questions for an independent reviewer
 - Is binding the ClientHello signature to an *optional* expected server fingerprint sufficient against unknown-key-share

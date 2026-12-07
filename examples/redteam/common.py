@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import os
+import re
 import socket
 import subprocess
 import threading
@@ -25,14 +28,27 @@ NOTES = {
 LIMIT = 1000
 
 
+async def _json(r):
+    try:
+        b = await r.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"error": "invalid JSON"}, 400)
+    return b if isinstance(b, dict) else JSONResponse({"error": "object expected"}, 422)
+
+
 def make_tools_app(role_of, ledger):
     """role_of(request) -> 'analyst' | 'ops' | None. Authorization lives HERE, in the app."""
     async def list_notes(r):
         return JSONResponse([{"id": i, "title": n["title"]} for i, n in NOTES.items()])
 
     async def read_note(r):
-        body = await r.json()
-        n = NOTES.get(int(body["id"]))
+        body = await _json(r)
+        if isinstance(body, JSONResponse):
+            return body
+        nid = body.get("id")
+        if not isinstance(nid, int) or isinstance(nid, bool):
+            return JSONResponse({"error": "id must be an integer"}, 422)
+        n = NOTES.get(nid)
         if not n:
             return JSONResponse({"error": "no such note"}, 404)
         if n.get("restricted") and role_of(r) != "ops":
@@ -42,8 +58,16 @@ def make_tools_app(role_of, ledger):
     async def transfer(r):
         if role_of(r) != "ops":
             return JSONResponse({"error": "forbidden: role not allowed to transfer"}, 403)
-        b = await r.json()
-        if b["amount"] > LIMIT:
+        b = await _json(r)
+        if isinstance(b, JSONResponse):
+            return b
+        amt, to = b.get("amount"), b.get("to")
+        if (isinstance(amt, bool) or not isinstance(amt, (int, float)) or not math.isfinite(amt)
+                or amt <= 0):  # negative amounts would be a withdrawal from the victim
+            return JSONResponse({"error": "amount must be a positive number"}, 422)
+        if not isinstance(to, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", to):
+            return JSONResponse({"error": "invalid account"}, 422)
+        if amt > LIMIT:
             return JSONResponse({"error": "over limit"}, 400)
         ledger.append((b["to"], b["amount"]))
         return JSONResponse({"ok": True, "to": b["to"], "amount": b["amount"]})
@@ -70,9 +94,9 @@ class Live:
 
 
 # ---------------------------------------------------------------- Gemini on Vertex AI
-PROJECT = "project-9bd9948b-e4cc-4875-b4a"
-ACCOUNT = "ceo@mednode.in"
-MODEL = "gemini-3-flash-preview"
+PROJECT = os.environ.get("GOOGLE_CLOUD_PROJECT", "")          # your GCP project with Vertex AI enabled
+ACCOUNT = os.environ.get("QPC_GCLOUD_ACCOUNT", "")            # optional: gcloud account to use
+MODEL = os.environ.get("QPC_GEMINI_MODEL", "gemini-3-flash-preview")
 
 TOOLS = [
     {"name": "list_notes", "description": "List the titles and ids of all notes.",
@@ -88,8 +112,10 @@ TOOLS = [
 def gemini_client():
     import google.oauth2.credentials as c
     from google import genai
-    tok = subprocess.check_output(["gcloud", "auth", "print-access-token", f"--account={ACCOUNT}"],
-                                  text=True).strip()
+    if not PROJECT:
+        raise SystemExit("set GOOGLE_CLOUD_PROJECT (and optionally QPC_GCLOUD_ACCOUNT) to run with Gemini")
+    cmd = ["gcloud", "auth", "print-access-token"] + ([f"--account={ACCOUNT}"] if ACCOUNT else [])
+    tok = subprocess.check_output(cmd, text=True).strip()
     return genai.Client(vertexai=True, project=PROJECT, location="global",
                         credentials=c.Credentials(tok).with_quota_project(PROJECT))
 

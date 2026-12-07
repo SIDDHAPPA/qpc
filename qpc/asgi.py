@@ -16,11 +16,14 @@ import json
 from urllib.parse import unquote
 
 import collections
+import re
 import time
 
 from . import mux as _mux
 from ._wire import pack
-from .agent import Agent
+from . import envelope
+from .agent import Agent, Message
+from .trust import TrustStore
 from .channel import HelloReplayCache, server_accept
 from .errors import QPCError, VerificationError
 
@@ -29,6 +32,11 @@ WELL_KNOWN = "/.well-known/qpc"
 HELLO_PATH, REQ_PATH, WS_PATH = "/__qpc__/hello", "/__qpc__/req", "/__qpc__/ws"
 STREAM_TYPE = b"application/qpc"
 PEER_HEADER = "x-qpc-peer"
+METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+_TOKEN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_BADVAL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_PATH = re.compile(r"^/(?!/)[\x21-\x7e]*$")
+MAX_HEADERS, MAX_HEADER_BYTES, MAX_TARGET = 100, 32 * 1024, 8192
 HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive",
        "upgrade", "te", "trailer", PEER_HEADER}
 
@@ -37,7 +45,8 @@ class QPCMiddleware:
     def __init__(self, app, agent: Agent, *, require: bool = True,
                  allow_unknown_clients: bool = False, max_body: int = 8 * 1024 * 1024,
                  session_ttl: float = 3600, max_sessions: int = 10_000,
-                 max_upload: int = 1 << 30):
+                 max_upload: int = 1 << 30, max_sessions_per_peer: int = 16,
+                 max_inflight_per_peer: int = 64, max_ws_message: int = 1 << 20):
         if agent.trust.mode != "strict" and not allow_unknown_clients:
             raise ValueError(
                 "server agent trusts unknown clients (TOFU). Use Agent(..., strict=True) "
@@ -46,6 +55,11 @@ class QPCMiddleware:
         self.app, self.agent, self.require, self.max_body = app, agent, require, max_body
         self.session_ttl, self.max_sessions, self.max_upload = session_ttl, max_sessions, max_upload
         self._hello_replay = HelloReplayCache()
+        self.max_sessions_per_peer, self.max_inflight_per_peer = max_sessions_per_peer, max_inflight_per_peer
+        self.max_ws_message = max_ws_message
+        self._inflight: collections.Counter = collections.Counter()
+        # anonymous servers must not pin (and persist) every stranger's key forever
+        self._trust = agent.trust if agent.trust.mode == "strict" else TrustStore(None, "open")
         self._sessions: collections.OrderedDict[bytes, _mux.ServerMux] = collections.OrderedDict()
 
     async def __call__(self, scope, receive, send):
@@ -59,7 +73,7 @@ class QPCMiddleware:
                     await receive()
                     await send({"type": "websocket.close", "code": 1008})
                 return
-            return await self.app(scope, receive, send)
+            return await self.app(_scrub(scope), receive, send)
         headers = {k.lower(): v for k, v in scope["headers"]}
         if scope["method"] == "GET" and scope["path"] == WELL_KNOWN:
             return await _respond(send, 200, b"text/plain", self.agent.card.encode())
@@ -72,7 +86,7 @@ class QPCMiddleware:
         if not is_qpc:
             if self.require:
                 return await _respond(send, 426, b"text/plain", b"qpc required")
-            return await self.app(scope, receive, send)
+            return await self.app(_scrub(scope), receive, send)
         await self._handle(scope, receive, send)
 
     async def _read_body(self, receive, send):
@@ -93,7 +107,9 @@ class QPCMiddleware:
         if body is None:
             return
         try:  # crypto is CPU-bound: keep the event loop free
-            msg = await asyncio.to_thread(self.agent.open, bytes(body))
+            o = await asyncio.to_thread(envelope.open_envelope, self.agent.identity, bytes(body),
+                                        self._trust, self.agent._replay)
+            msg = Message(o.plaintext, o.sender, o.msg_id, o.aad)
             req = json.loads(msg.data)
             inner = _inner_scope(scope, req, msg.sender.fingerprint)
             payload = base64.b64decode(req.get("b", ""))
@@ -121,11 +137,14 @@ class QPCMiddleware:
             return
         try:
             reply, sess = await asyncio.to_thread(server_accept, self.agent.identity,
-                                                  self.agent.trust, body, None, self._hello_replay)
+                                                  self._trust, body, None, self._hello_replay)
         except Exception:
             return await _respond(send, 403, b"text/plain", b"rejected")
         sid = _mux.new_sid()
         self._prune()
+        mine = [s for s, m in self._sessions.items() if m.peer.fingerprint == sess.peer.fingerprint]
+        for s in mine[: max(0, len(mine) - self.max_sessions_per_peer + 1)]:
+            del self._sessions[s]  # a peer can only evict ITS OWN oldest sessions
         self._sessions[sid] = _mux.ServerMux(sid, sess.c2s, sess.s2c, sess.master, sess.peer)
         await _respond(send, 200, QPC_TYPE, pack(sid, reply))
 
@@ -147,6 +166,16 @@ class QPCMiddleware:
             return await _respond(send, 401, b"text/plain", b"unknown session")
         mode = bytes(buf[_mux.SID_LEN + 8:_mux.HDR_LEN])
         ctr = int.from_bytes(buf[_mux.SID_LEN:_mux.SID_LEN + 8], "big")
+        fp = m.peer.fingerprint
+        if self._inflight[fp] >= self.max_inflight_per_peer:
+            return await _respond(send, 429, b"text/plain", b"too many requests in flight")
+        self._inflight[fp] += 1
+        try:
+            return await self._mux_request2(scope, receive, send, m, mode, ctr, buf, more)
+        finally:
+            self._inflight[fp] -= 1
+
+    async def _mux_request2(self, scope, receive, send, m, mode, ctr, buf, more):
         disconnected = asyncio.Event()
         bodyq: asyncio.Queue = asyncio.Queue()
         aborted = False
@@ -329,6 +358,16 @@ class QPCMiddleware:
             m = None
         if m is None or time.time() - m.created > self.session_ttl:
             return await deny(4401)
+        fp = m.peer.fingerprint
+        if self._inflight[fp] >= self.max_inflight_per_peer:
+            return await deny(4429)
+        self._inflight[fp] += 1
+        try:
+            return await self._ws_run(scope, receive, send, m, deny)
+        finally:
+            self._inflight[fp] -= 1
+
+    async def _ws_run(self, scope, receive, send, m, deny):
         try:
             msg = await asyncio.wait_for(receive(), 15)
             _, plain = m.open_request(msg.get("bytes") or b"")
@@ -351,7 +390,7 @@ class QPCMiddleware:
         except Exception:
             return await deny()
 
-        inbox: asyncio.Queue = asyncio.Queue()
+        inbox: asyncio.Queue = asyncio.Queue(maxsize=64)  # backpressure, not unbounded memory
         inbox.put_nowait({"type": "websocket.connect"})
 
         async def pump():  # outer -> app
@@ -359,23 +398,25 @@ class QPCMiddleware:
                 while True:
                     ev = await receive()
                     if ev["type"] == "websocket.disconnect":
-                        inbox.put_nowait({"type": "websocket.disconnect", "code": ev.get("code", 1005)})
+                        await inbox.put({"type": "websocket.disconnect", "code": ev.get("code", 1005)})
                         return
                     raw = ev.get("bytes")
                     if raw is None:
                         raise QPCError("plaintext websocket frame")
+                    if len(raw) > self.max_ws_message + 64:
+                        raise QPCError("websocket message too large")
                     pt = crypto.open(raw)
                     kind, data = pt[0], pt[1:]
                     if kind == 0:
-                        inbox.put_nowait({"type": "websocket.receive", "text": data.decode()})
+                        await inbox.put({"type": "websocket.receive", "text": data.decode()})
                     elif kind == 1:
-                        inbox.put_nowait({"type": "websocket.receive", "bytes": data})
+                        await inbox.put({"type": "websocket.receive", "bytes": data})
                     elif kind == 3:
-                        inbox.put_nowait({"type": "websocket.disconnect",
-                                          "code": int.from_bytes(data[:2], "big") or 1005})
+                        await inbox.put({"type": "websocket.disconnect",
+                                         "code": int.from_bytes(data[:2], "big") or 1005})
                         return
             except Exception:
-                inbox.put_nowait({"type": "websocket.disconnect", "code": 1008})
+                await inbox.put({"type": "websocket.disconnect", "code": 1008})
 
         async def inner_send(ev):
             t = ev["type"]
@@ -406,7 +447,37 @@ class QPCMiddleware:
             task.cancel()
 
 
+def _validate(req: dict) -> None:
+    """Everything inside the tunnel is attacker-controlled once a peer is authenticated:
+    never let it smuggle a different method, path, or header into your app."""
+    if not isinstance(req.get("m"), str) or req["m"].upper() not in METHODS:
+        raise ValueError("bad method")
+    p = req.get("p")
+    if not isinstance(p, str) or len(p) > MAX_TARGET or not _PATH.match(p):
+        raise ValueError("bad path")
+    hs = req.get("h", [])
+    if not isinstance(hs, list) or len(hs) > MAX_HEADERS:
+        raise ValueError("too many headers")
+    total = 0
+    for h in hs:
+        if (not isinstance(h, list) or len(h) != 2 or not isinstance(h[0], str)
+                or not isinstance(h[1], str) or not _TOKEN.match(h[0]) or _BADVAL.search(h[1])):
+            raise ValueError("bad header")
+        total += len(h[0]) + len(h[1])
+    if total > MAX_HEADER_BYTES:
+        raise ValueError("headers too large")
+
+
+def _scrub(scope: dict) -> dict:
+    """Plaintext/pass-through traffic never gets to claim an authenticated peer."""
+    s = dict(scope)
+    s["headers"] = [(k, v) for k, v in scope.get("headers", []) if k.lower() != PEER_HEADER.encode()]
+    s.pop("qpc", None)
+    return s
+
+
 def _inner_scope(scope, req: dict, peer_fp: str) -> dict:
+    _validate(req)
     target = req["p"]
     path, _, query = target.partition("?")
     hdrs = [(k.lower().encode(), v.encode()) for k, v in req.get("h", [])

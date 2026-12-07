@@ -13,11 +13,12 @@ from .identity import PublicIdentity, home
 class TrustStore:
     """mode="tofu": unknown peers are accepted once and pinned by name.
     mode="strict": only explicitly pinned identities are accepted.
+    mode="open": accepts any identity and records nothing (public servers).
     A name that later shows a different identity ALWAYS raises KeyChanged."""
 
     def __init__(self, path: str | Path | None = None, mode: str = "tofu"):
-        if mode not in ("tofu", "strict"):
-            raise ValueError("mode must be 'tofu' or 'strict'")
+        if mode not in ("tofu", "strict", "open"):
+            raise ValueError("mode must be 'tofu', 'strict' or 'open'")
         self.mode = mode
         self.path = Path(path) if path else None
         self._names: dict[str, str] = {}   # name -> fingerprint
@@ -55,7 +56,12 @@ class TrustStore:
         rec = self._fps.get(fp)
         return PublicIdentity.from_card(rec["card"]) if rec else None
 
+    def is_pinned(self, pub: PublicIdentity) -> bool:
+        return pub.fingerprint in self._fps
+
     def check(self, pub: PublicIdentity, name: str | None = None) -> None:
+        if self.mode == "open":  # accept anyone, remember nothing (no unbounded growth)
+            return
         fp = pub.fingerprint
         if name and name in self._names and self._names[name] != fp:
             raise KeyChanged(f"identity for {name!r} changed: possible impersonation")
