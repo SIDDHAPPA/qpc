@@ -31,8 +31,10 @@ MAX_RECORDS = 2**32
 class Session:
     """Established channel: ordered, authenticated, encrypted records."""
 
-    def __init__(self, send_key: bytes, recv_key: bytes, peer: PublicIdentity):
+    def __init__(self, send_key: bytes, recv_key: bytes, peer: PublicIdentity,
+                 c2s: bytes = b"", s2c: bytes = b"", master: bytes = b""):
         self.peer = peer
+        self.c2s, self.s2c, self.master = c2s, s2c, master  # for the HTTP/WS mux layer
         self._send, self._recv = AESGCM(send_key), AESGCM(recv_key)
         self._sn = self._rn = 0
 
@@ -57,10 +59,10 @@ class Session:
         return pt
 
 
-def _keys(ss: bytes, ch: bytes, sh_body: bytes) -> tuple[bytes, bytes]:
+def _keys(ss: bytes, ch: bytes, sh_body: bytes) -> tuple[bytes, bytes, bytes]:
     h = hashlib.sha256(ch + sh_body).digest()
-    okm = HKDF(hashes.SHA256(), 64, salt=h, info=b"qpc-session-v1").derive(ss)
-    return okm[:32], okm[32:]  # client->server, server->client
+    okm = HKDF(hashes.SHA256(), 96, salt=h, info=b"qpc-session-v1").derive(ss)
+    return okm[:32], okm[32:64], okm[64:]  # client->server, server->client, master
 
 
 class ClientHandshake:
@@ -94,8 +96,8 @@ class ClientHandshake:
         self.trust.check(server, self.server_name)
         ss = kem.decaps(self._sk, ct, hashlib.sha256(self._hello).digest())
         self._sk = b""  # drop ephemeral secret reference
-        c2s, s2c = _keys(ss, self._hello, body)
-        return Session(c2s, s2c, server)
+        c2s, s2c, master = _keys(ss, self._hello, body)
+        return Session(c2s, s2c, server, c2s, s2c, master)
 
 
 def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
@@ -118,5 +120,5 @@ def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
     ct, ss = kem.encaps(epk, hashlib.sha256(client_hello).digest())
     sh_body = pack(b"QPCS1", me.public.to_bytes(), ct)
     reply = pack(sh_body, me.sign(client_hello + sh_body, SH_CTX))
-    c2s, s2c = _keys(ss, client_hello, sh_body)
-    return reply, Session(s2c, c2s, client)
+    c2s, s2c, master = _keys(ss, client_hello, sh_body)
+    return reply, Session(s2c, c2s, client, c2s, s2c, master)

@@ -15,10 +15,19 @@ import base64
 import json
 from urllib.parse import unquote
 
+import collections
+import time
+
+from . import mux as _mux
+from ._wire import pack
 from .agent import Agent
+from .channel import server_accept
+from .errors import QPCError
 
 QPC_TYPE = b"application/qpc"
 WELL_KNOWN = "/.well-known/qpc"
+HELLO_PATH, REQ_PATH, WS_PATH = "/__qpc__/hello", "/__qpc__/req", "/__qpc__/ws"
+STREAM_TYPE = b"application/qpc"
 PEER_HEADER = "x-qpc-peer"
 HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive",
        "upgrade", "te", "trailer", PEER_HEADER}
@@ -26,18 +35,23 @@ HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive"
 
 class QPCMiddleware:
     def __init__(self, app, agent: Agent, *, require: bool = True,
-                 allow_unknown_clients: bool = False, max_body: int = 8 * 1024 * 1024):
+                 allow_unknown_clients: bool = False, max_body: int = 8 * 1024 * 1024,
+                 session_ttl: float = 3600, max_sessions: int = 10_000):
         if agent.trust.mode != "strict" and not allow_unknown_clients:
             raise ValueError(
                 "server agent trusts unknown clients (TOFU). Use Agent(..., strict=True) "
                 "and agent.add_peer() for each allowed client, or pass "
                 "allow_unknown_clients=True to accept anyone who can reach you.")
         self.app, self.agent, self.require, self.max_body = app, agent, require, max_body
+        self.session_ttl, self.max_sessions = session_ttl, max_sessions
+        self._sessions: collections.OrderedDict[bytes, _mux.ServerMux] = collections.OrderedDict()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
             return await self.app(scope, receive, send)
         if scope["type"] != "http":
+            if scope["type"] == "websocket" and scope["path"] == WS_PATH:
+                return await self._ws(scope, receive, send)
             if self.require:
                 if scope["type"] == "websocket":
                     await receive()
@@ -47,6 +61,10 @@ class QPCMiddleware:
         headers = {k.lower(): v for k, v in scope["headers"]}
         if scope["method"] == "GET" and scope["path"] == WELL_KNOWN:
             return await _respond(send, 200, b"text/plain", self.agent.card.encode())
+        if scope["method"] == "POST" and scope["path"] == HELLO_PATH:
+            return await self._hello(scope, receive, send)
+        if scope["method"] == "POST" and scope["path"] == REQ_PATH:
+            return await self._mux_request(scope, receive, send)
         is_qpc = (scope["method"] == "POST"
                   and headers.get(b"content-type", b"").split(b";")[0].strip() == QPC_TYPE)
         if not is_qpc:
@@ -55,17 +73,23 @@ class QPCMiddleware:
             return await self.app(scope, receive, send)
         await self._handle(scope, receive, send)
 
-    async def _handle(self, scope, receive, send):
+    async def _read_body(self, receive, send):
         body = bytearray()
         while True:
             m = await receive()
             if m["type"] != "http.request":
-                return
+                return None
             body += m.get("body", b"")
             if len(body) > self.max_body:
-                return await _respond(send, 413, b"text/plain", b"too large")
+                await _respond(send, 413, b"text/plain", b"too large")
+                return None
             if not m.get("more_body"):
-                break
+                return bytes(body)
+
+    async def _handle(self, scope, receive, send):
+        body = await self._read_body(receive, send)
+        if body is None:
+            return
         try:  # crypto is CPU-bound: keep the event loop free
             msg = await asyncio.to_thread(self.agent.open, bytes(body))
             req = json.loads(msg.data)
@@ -80,6 +104,210 @@ class QPCMiddleware:
         sealed = await asyncio.to_thread(
             self.agent.seal, msg.sender, out, 60, aad=msg.msg_id)
         await _respond(send, 200, QPC_TYPE, sealed)
+
+    def _prune(self):
+        now = time.time()
+        for sid in [s for s, m in self._sessions.items() if now - m.created > self.session_ttl]:
+            del self._sessions[sid]
+        while len(self._sessions) >= self.max_sessions:
+            self._sessions.popitem(last=False)
+
+
+    async def _hello(self, scope, receive, send):
+        body = await self._read_body(receive, send)
+        if body is None:
+            return
+        try:
+            reply, sess = await asyncio.to_thread(server_accept, self.agent.identity,
+                                                  self.agent.trust, body)
+        except Exception:
+            return await _respond(send, 403, b"text/plain", b"rejected")
+        sid = _mux.new_sid()
+        self._prune()
+        self._sessions[sid] = _mux.ServerMux(sid, sess.c2s, sess.s2c, sess.master, sess.peer)
+        await _respond(send, 200, QPC_TYPE, pack(sid, reply))
+
+
+    async def _mux_request(self, scope, receive, send):
+        body = await self._read_body(receive, send)
+        if body is None:
+            return
+        m = self._sessions.get(body[:_mux.SID_LEN])
+        if m is None or time.time() - m.created > self.session_ttl:
+            return await _respond(send, 401, b"text/plain", b"unknown session")
+        try:
+            ctr, plain = m.open_request(body)
+            req = json.loads(plain)
+            inner = _inner_scope(scope, req, m.peer.fingerprint)
+            payload = base64.b64decode(req.get("b", ""))
+        except Exception:
+            return await _respond(send, 403, b"text/plain", b"rejected")
+
+        w = m.writer(ctr)
+        disconnected = asyncio.Event()
+        sent_body = False
+
+        async def watch():  # outer client went away -> tell the app
+            while True:
+                msg = await receive()
+                if msg["type"] == "http.disconnect":
+                    disconnected.set()
+                    return
+
+        first = True
+
+        async def emit(frame: bytes, more: bool):
+            nonlocal first
+            if first:
+                first = False
+                await send({"type": "http.response.start", "status": 200,
+                            "headers": [(b"content-type", STREAM_TYPE), (b"cache-control", b"no-store"),
+                                        (b"x-accel-buffering", b"no")]})
+            await send({"type": "http.response.body", "body": frame, "more_body": more})
+
+        delivered = False
+
+        async def inner_receive():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        started = False
+        finished = False
+
+        async def inner_send(msg):
+            nonlocal started, finished
+            if msg["type"] == "http.response.start" and not started:
+                started = True
+                head = json.dumps({"s": msg["status"], "h": [
+                    [k.decode("latin1"), v.decode("latin1")] for k, v in msg.get("headers", [])
+                    if k.lower() not in (b"content-length", b"transfer-encoding")]}).encode()
+                await emit(w.frame(head), True)
+            elif msg["type"] == "http.response.body" and started and not finished:
+                if msg.get("body"):
+                    await emit(w.frame(msg["body"]), True)
+                if not msg.get("more_body"):
+                    # response complete: close the stream now and, like a real server,
+                    # tell the app the connection is over (some frameworks wait for it)
+                    finished = True
+                    await emit(w.frame(b"", final=True), False)
+                    disconnected.set()
+
+        watcher = asyncio.create_task(watch())
+        try:
+            try:
+                await self.app(inner, inner_receive, inner_send)
+            except Exception:
+                if not started:
+                    started = True
+                    await emit(w.frame(json.dumps({"s": 500, "h": []}).encode()), True)
+                    await emit(w.frame(b"internal error"), True)
+            if not started:  # app returned without responding
+                started = True
+                await emit(w.frame(json.dumps({"s": 500, "h": []}).encode()), True)
+            if not finished:
+                finished = True
+                await emit(w.frame(b"", final=True), False)
+        except Exception:
+            pass  # outer connection died mid-stream
+        finally:
+            watcher.cancel()
+
+
+    async def _ws(self, scope, receive, send):
+        first = await receive()
+        if first["type"] != "websocket.connect":
+            return
+        await send({"type": "websocket.accept"})
+
+        async def deny(code=4403):
+            await send({"type": "websocket.close", "code": code})
+
+        q = dict(p.split("=", 1) for p in scope["query_string"].decode().split("&") if "=" in p)
+        try:
+            m = self._sessions.get(bytes.fromhex(q.get("sid", "")))
+        except ValueError:
+            m = None
+        if m is None or time.time() - m.created > self.session_ttl:
+            return await deny(4401)
+        try:
+            msg = await asyncio.wait_for(receive(), 15)
+            _, plain = m.open_request(msg.get("bytes") or b"")
+            req = json.loads(plain)
+            wsid = base64.b64decode(req["w"])
+            crypto = m.ws_crypto(wsid, client=False)
+            path, _, query = req["p"].partition("?")
+            hdrs = [(k.lower().encode(), v.encode()) for k, v in req.get("h", [])
+                    if k.lower() not in HOP and k.lower() not in
+                    ("sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "upgrade")]
+            hdrs.append((PEER_HEADER.encode(), m.peer.fingerprint.encode()))
+            hdrs.append((b"host", dict(scope["headers"]).get(b"host", b"")))
+            inner = {"type": "websocket", "asgi": scope.get("asgi", {"version": "3.0"}),
+                     "http_version": "1.1", "scheme": "ws" if scope.get("scheme") != "wss" else "wss",
+                     "path": unquote(path), "raw_path": path.encode(), "query_string": query.encode(),
+                     "root_path": scope.get("root_path", ""), "headers": hdrs,
+                     "client": scope.get("client"), "server": scope.get("server"),
+                     "subprotocols": req.get("sub", []), "extensions": {}, "state": {},
+                     "qpc": {"peer": m.peer.fingerprint}}
+        except Exception:
+            return await deny()
+
+        inbox: asyncio.Queue = asyncio.Queue()
+        inbox.put_nowait({"type": "websocket.connect"})
+
+        async def pump():  # outer -> app
+            try:
+                while True:
+                    ev = await receive()
+                    if ev["type"] == "websocket.disconnect":
+                        inbox.put_nowait({"type": "websocket.disconnect", "code": ev.get("code", 1005)})
+                        return
+                    raw = ev.get("bytes")
+                    if raw is None:
+                        raise QPCError("plaintext websocket frame")
+                    pt = crypto.open(raw)
+                    kind, data = pt[0], pt[1:]
+                    if kind == 0:
+                        inbox.put_nowait({"type": "websocket.receive", "text": data.decode()})
+                    elif kind == 1:
+                        inbox.put_nowait({"type": "websocket.receive", "bytes": data})
+                    elif kind == 3:
+                        inbox.put_nowait({"type": "websocket.disconnect",
+                                          "code": int.from_bytes(data[:2], "big") or 1005})
+                        return
+            except Exception:
+                inbox.put_nowait({"type": "websocket.disconnect", "code": 1008})
+
+        async def inner_send(ev):
+            t = ev["type"]
+            if t == "websocket.accept":
+                body = json.dumps({"sub": ev.get("subprotocol")}).encode()
+                await send({"type": "websocket.send", "bytes": crypto.seal(b"\x02" + body)})
+            elif t == "websocket.send":
+                if ev.get("text") is not None:
+                    frame = b"\x00" + ev["text"].encode()
+                else:
+                    frame = b"\x01" + (ev.get("bytes") or b"")
+                await send({"type": "websocket.send", "bytes": crypto.seal(frame)})
+            elif t in ("websocket.close", "websocket.http.response.start"):
+                code = ev.get("code", 1000) if t == "websocket.close" else 403
+                await send({"type": "websocket.send",
+                            "bytes": crypto.seal(b"\x03" + code.to_bytes(2, "big"))})
+                await send({"type": "websocket.close", "code": 1000})
+
+        task = asyncio.create_task(pump())
+        try:
+            await self.app(inner, inbox.get, inner_send)
+        except Exception:
+            try:
+                await inner_send({"type": "websocket.close", "code": 1011})
+            except Exception:
+                pass
+        finally:
+            task.cancel()
 
 
 def _inner_scope(scope, req: dict, peer_fp: str) -> dict:

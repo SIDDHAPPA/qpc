@@ -31,6 +31,9 @@ class TCIO:  # sync I/O adapter that talks to the ASGI app in-process
     def post(self, url, body):
         r = self.c.post(url, content=body, headers={"content-type": "application/qpc"})
         return r.status_code, r.content
+    def post_stream(self, url, body):
+        s, c = self.post(url, body)
+        return s, iter([c])
 
 
 @pytest.fixture()
@@ -80,7 +83,7 @@ def test_tampered_and_swapped_response(env, tmp_path):
         def post(self, url, body):
             s, out = io.post(url, body)
             return s, out[:100] + bytes([out[100] ^ 1]) + out[101:]
-    c = SecureHTTPClient("http://t", cli, server="srv", io=Bad(app))
+    c = SecureHTTPClient("http://t", cli, server="srv", io=Bad(app), stateless=True)
     with pytest.raises(VerificationError):
         c.get("/q?x=1")
 
@@ -88,12 +91,12 @@ def test_tampered_and_swapped_response(env, tmp_path):
 def test_response_bound_to_request(env):
     srv, cli, app = env
     io = TCIO(app)
-    c = SecureHTTPClient("http://t", cli, server="srv", io=io)
+    c = SecureHTTPClient("http://t", cli, server="srv", io=io, stateless=True)
     _, out = io.post("http://t/__qpc__", c._ensure().prepare("GET", "/q?x=1", [], b"")[0])
 
     class Replay(TCIO):
         def post(self, url, body): return 200, out  # response for a different request
-    c2 = SecureHTTPClient("http://t", cli, server="srv", io=Replay(app))
+    c2 = SecureHTTPClient("http://t", cli, server="srv", io=Replay(app), stateless=True)
     with pytest.raises(VerificationError):
         c2.get("/q?x=1")
 

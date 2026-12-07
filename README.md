@@ -71,11 +71,30 @@ from qpc.http import AsyncQPCTransport      # or QPCTransport for sync
 client = httpx.AsyncClient(transport=AsyncQPCTransport(alice, SERVER_CARD))
 ```
 
-Stdlib-only client: `SecureHTTPClient("https://host", alice, server=SERVER_CARD).post("/x", json_body={...})`.
+Stdlib-only client: `SecureHTTPClient("https://host", alice, server=SERVER_CARD).get("/x")` (`.stream()` for incremental bodies).
 MCP example (official SDK, `mcp<2`): [examples/mcp_over_qpc.py](examples/mcp_over_qpc.py).
-Each request/response pair is a sealed, signed, replay-protected envelope; responses are bound to their request.
-Limits: SSE/streamed responses are buffered; WebSockets are refused; per-request cost is higher than TLS
-(no session reuse yet) because each request carries a full signature. Use alongside TLS, not instead of it, for network hygiene.
+
+### How it stays cheap, streamable and WebSocket-capable
+
+One hybrid handshake per client (the only place that uses signatures) creates a session. After that every
+HTTP request/response is just AES-256-GCM:
+
+| Per-request cost (local, Starlette) | liboqs | pure Python |
+|---|---|---|
+| one sealed envelope per request (`stateless=True`) | 1.2 ms | 68 ms |
+| session records (default) | 0.35 ms | 0.36 ms |
+
+- **Concurrent & out-of-order** requests share a session (replay window of 4096 counters).
+- **Streaming (SSE etc.)**: responses are framed AEAD records with a "final" flag, delivered incrementally;
+  truncation, reordering or splicing a stream is detected.
+- **WebSockets**: `qpc.ws.connect(AsyncQPCTransport(...), "ws://host/path")`: per-socket keys, strictly ordered
+  encrypted frames; the app sees a normal WebSocket plus the verified `x-qpc-peer` header. Needs `pip install websockets`.
+- Sessions expire (default 1 h), survive server restarts transparently (client re-handshakes on 401), and keep forward secrecy.
+- Tested against Starlette, FastAPI, Quart, Litestar, Django (ASGI) and a hand-written raw ASGI app, over real uvicorn servers
+  with the sync httpx transport, async transport and stdlib client.
+
+Remaining limits: request bodies are buffered (no streaming uploads, 8 MB default cap); WSGI-only apps aren't supported
+(wrap with an ASGI adapter); HTTP/2 server push and trailers aren't carried. Still use TLS for the outer network hop if you can.
 
 ## What you get
 
