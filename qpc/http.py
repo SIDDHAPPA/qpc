@@ -19,7 +19,7 @@ from . import mux as _mux
 from ._wire import unpack
 from .asgi import HELLO_PATH, HOP, QPC_TYPE, REQ_PATH, WELL_KNOWN
 from .channel import ClientHandshake
-from .errors import QPCError, UntrustedPeer, VerificationError
+from .errors import QPCError, RevokedPeer, UntrustedPeer, VerificationError
 from .identity import PublicIdentity
 
 ENDPOINT = "/__qpc__"
@@ -119,9 +119,10 @@ class _Hello:
 
     @staticmethod
     def finish(hs, body: bytes) -> _mux.ClientMux:
-        sid, reply = unpack(body, 2)
-        s = hs.finish(reply)
-        return _mux.ClientMux(sid, s.c2s, s.s2c, s.master, s.peer)
+        s = hs.finish(body)  # the session id is inside the signed server hello
+        if len(s.sid) != _mux.SID_LEN:
+            raise VerificationError("server did not provide a session id")
+        return _mux.ClientMux(s.sid, s.c2s, s.s2c, s.master, s.peer)
 
 
 def _mux_request(mux: _mux.ClientMux, method: str, target: str, headers, body: bytes):
@@ -199,6 +200,8 @@ class SecureHTTPClient:
 
     def _session(self) -> _mux.ClientMux:
         with self._lock:
+            if self._mux is not None and self.agent.trust.is_revoked(self._mux.peer):
+                self._mux = None  # server key was revoked/rotated out: drop the session
             if self._mux is None or self._mux.stale():
                 hello = _Hello(self.agent, self._ensure().server, self.base)
                 hs, blob = hello.start()
@@ -312,6 +315,8 @@ if httpx:
 
         def _session(self, request) -> _mux.ClientMux:
             with self._lock:
+                if self.agent.trust.is_revoked(self._server):
+                    raise RevokedPeer("server identity was revoked or rotated out")
                 if self._mux is None or self._mux.stale():
                     hello = _Hello(self.agent, self._server, str(request.url.copy_with(raw_path=b"/")))
                     hs, blob = hello.start()
@@ -373,6 +378,8 @@ if httpx:
 
         async def ensure_mux(self, request) -> _mux.ClientMux:
             async with self._lock:
+                if self.agent.trust.is_revoked(self._server):
+                    raise RevokedPeer("server identity was revoked or rotated out")
                 if self._mux is None or self._mux.stale():
                     hello = _Hello(self.agent, self._server, str(request.url.copy_with(raw_path=b"/")))
                     hs, blob = await asyncio.to_thread(hello.start)

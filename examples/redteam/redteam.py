@@ -89,7 +89,9 @@ async def main(use_llm: bool):
     roles = {analyst.fingerprint: "analyst", ops.fingerprint: "ops"}
 
     ledger_q, ledger_p = [], []
-    mw = QPCMiddleware(make_tools_app(lambda r: roles.get(r.headers.get("x-qpc-peer", "")), ledger_q), srv)
+    # generous handshake limits here: the fuzzers below open hundreds of sessions from one IP on purpose
+    mw = QPCMiddleware(make_tools_app(lambda r: roles.get(r.headers.get("x-qpc-peer", "")), ledger_q), srv,
+                       hello_rate_per_ip=5000, hello_rate_global=5000)
     Q = Live(mw)                                                       # protected by QPC
     P = Live(make_tools_app(lambda r: r.headers.get("x-agent-role"), ledger_p))  # plaintext control
     print(f"\nQPC tool server on {Q.url}   |   plaintext control server on {P.url}")
@@ -231,7 +233,7 @@ async def main(use_llm: bool):
     body, _sig = unpack(hello, 2)
     _m, _cpub, epk, _n, _ts, _efp = unpack(body, 6)
     ct, ss = kem.encaps(epk, hashlib.sha256(hello).digest())  # attacker ignores 'addressed to srv'
-    sh = pack(b"QPCS1", evil_id.public.to_bytes(), ct)
+    sh = pack(b"QPCS1", evil_id.public.to_bytes(), ct, b"")
     from qpc.channel import SH_CTX
     forged_reply = pack(sh, evil_id.sign(hello + sh, SH_CTX))
     try:
@@ -279,8 +281,15 @@ async def main(use_llm: bool):
     junk = [httpx.post(Q.url + HELLO_PATH, content=os.urandom(3000), headers=hdr).status_code for _ in range(200)]
     after = (await ops_client.get(Q.url + "/tools/list_notes")).status_code
     record("Q11", "20 MB body + 200 garbage hellos, then a legit request",
-           "HELD" if big.status_code == 413 and set(junk) == {403} and after == 200 else "BREACHED",
+           "HELD" if big.status_code == 413 and set(junk) <= {403, 429} and after == 200 else "BREACHED",
            f"{time.time() - t0:.1f}s, legit request still HTTP {after}")
+
+    # Q11b the DEFAULT rate limits throttle a handshake flood from one address
+    D = Live(QPCMiddleware(make_tools_app(lambda r: None, []), srv))
+    flood = [httpx.post(D.url + HELLO_PATH, content=os.urandom(3000), headers=hdr).status_code for _ in range(120)]
+    D.stop()
+    record("Q11b", "120 handshake attempts from one IP against default limits",
+           "HELD" if flood.count(429) > 50 else "BREACHED", f"{flood.count(429)} of 120 throttled (429)")
 
     # Q12 downgrade / WebSocket without QPC
     import websockets

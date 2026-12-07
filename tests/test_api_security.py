@@ -76,7 +76,7 @@ def test_anonymous_server_does_not_pin_or_persist_strangers(tmp_path):
 def test_peer_cannot_evict_other_peers_sessions(live, agents, tmp_path):
     srv, a = agents
     b = Agent("b", directory=str(tmp_path / "b")); srv.add_peer("b", b.card); b.add_peer("srv", srv.card)
-    L = live(APP, max_sessions=40, max_sessions_per_peer=4)
+    L = live(APP, max_sessions=40, max_sessions_per_peer=4, hello_rate_per_ip=10000, hello_rate_global=10000)
     victim = SecureHTTPClient(L.url, b, server="srv"); victim.get("/x")
     for _ in range(60):  # attacker (a valid peer) churns handshakes
         SecureHTTPClient(L.url, a, server="srv").get("/x")

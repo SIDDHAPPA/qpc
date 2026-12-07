@@ -49,8 +49,9 @@ class Session:
     """Established channel: ordered, authenticated, encrypted records."""
 
     def __init__(self, send_key: bytes, recv_key: bytes, peer: PublicIdentity,
-                 c2s: bytes = b"", s2c: bytes = b"", master: bytes = b""):
-        self.peer = peer
+                 c2s: bytes = b"", s2c: bytes = b"", master: bytes = b"", sid: bytes = b""):
+        self.peer, self.sid = peer, sid
+        self._send_key, self._recv_key = send_key, recv_key
         self.c2s, self.s2c, self.master = c2s, s2c, master  # for the HTTP/WS mux layer
         self._send, self._recv = AESGCM(send_key), AESGCM(recv_key)
         self._sn = self._rn = 0
@@ -74,6 +75,11 @@ class Session:
             raise VerificationError("record failed authentication") from e
         self._rn += 1
         return pt
+
+
+def _sub(key: bytes, label: bytes) -> bytes:
+    """Domain-separated sub-key: TCP records never share a key with the HTTP/WebSocket mux."""
+    return HKDF(hashes.SHA256(), 32, salt=None, info=b"qpc-subkey-" + label).derive(key)
 
 
 def _keys(ss: bytes, ch: bytes, sh_body: bytes) -> tuple[bytes, bytes, bytes]:
@@ -100,7 +106,7 @@ class ClientHandshake:
     def finish(self, server_hello: bytes) -> Session:
         try:
             body, signature = unpack(server_hello, 2)
-            magic, spub, ct = unpack(body, 3)
+            magic, spub, ct, sid = unpack(body, 4)
             server = PublicIdentity.from_bytes(spub)
         except (WireError, ValueError) as e:
             raise VerificationError("malformed server hello") from e
@@ -114,12 +120,15 @@ class ClientHandshake:
         ss = kem.decaps(self._sk, ct, hashlib.sha256(self._hello).digest())
         self._sk = b""  # drop ephemeral secret reference
         c2s, s2c, master = _keys(ss, self._hello, body)
-        return Session(c2s, s2c, server, c2s, s2c, master)
+        return Session(_sub(c2s, b"tcp"), _sub(s2c, b"tcp"), server, c2s, s2c, master, sid)
 
 
 def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
                   client_name: str | None = None,
-                  replay: HelloReplayCache | None = None) -> tuple[bytes, Session]:
+                  replay: HelloReplayCache | None = None,
+                  sid: bytes = b"") -> tuple[bytes, Session]:
+    """`sid` (HTTP session id) is placed inside the SIGNED server hello, so an on-path
+    attacker cannot swap it."""
     try:
         body, signature = unpack(client_hello, 2)
         magic, cpub, epk, _nonce, ts, efp = unpack(body, 6)
@@ -139,8 +148,11 @@ def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
     trust.check(client, client_name)
     if replay is not None:
         replay.check_and_add(client_hello)  # after signature check: forgeries can't fill it
-    ct, ss = kem.encaps(epk, hashlib.sha256(client_hello).digest())
-    sh_body = pack(b"QPCS1", me.public.to_bytes(), ct)
+    try:
+        ct, ss = kem.encaps(epk, hashlib.sha256(client_hello).digest())
+    except Exception as e:  # e.g. low-order X25519 point
+        raise VerificationError("invalid ephemeral key") from e
+    sh_body = pack(b"QPCS1", me.public.to_bytes(), ct, sid)
     reply = pack(sh_body, me.sign(client_hello + sh_body, SH_CTX))
     c2s, s2c, master = _keys(ss, client_hello, sh_body)
-    return reply, Session(s2c, c2s, client, c2s, s2c, master)
+    return reply, Session(_sub(s2c, b"tcp"), _sub(c2s, b"tcp"), client, c2s, s2c, master, sid)

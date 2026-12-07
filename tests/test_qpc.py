@@ -130,8 +130,8 @@ def test_channel_rejects_wrong_server_and_tamper():
 
 def test_tcp_end_to_end(tmp_path):
     async def run():
-        a, b = Agent("a", directory=str(tmp_path / "a")), Agent("b", directory=str(tmp_path / "b"))
-        a.add_peer("b", b.card)
+        a, b = Agent("a", directory=str(tmp_path / "a")), Agent("b", directory=str(tmp_path / "b"), strict=True)
+        a.add_peer("b", b.card); b.add_peer("a", a.card)
 
         async def echo(conn):
             await conn.send(b"echo:" + await conn.recv())

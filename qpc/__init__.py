@@ -7,11 +7,12 @@
     print(bob.open(blob).json())
 """
 from .agent import Agent, Message
-from .errors import (KeyChanged, QPCError, ReplayError, UntrustedPeer,
+from .audit import AuditLog
+from .errors import (KeyChanged, QPCError, ReplayError, RevokedPeer, UntrustedPeer,
                      VerificationError)
 from .identity import Identity, PublicIdentity
 from .trust import TrustStore
 
 __all__ = ["Agent", "Message", "Identity", "PublicIdentity", "TrustStore",
-           "QPCError", "VerificationError", "ReplayError", "UntrustedPeer", "KeyChanged"]
+           "AuditLog", "RevokedPeer", "QPCError", "VerificationError", "ReplayError", "UntrustedPeer", "KeyChanged"]
 __version__ = "0.1.0"

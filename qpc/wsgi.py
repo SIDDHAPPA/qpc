@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import io
 import tempfile
-from urllib.parse import unquote
 
 _END = object()
 
@@ -42,7 +41,7 @@ class WSGIAdapter:
 
         environ = {
             "REQUEST_METHOD": scope["method"], "SCRIPT_NAME": scope.get("root_path", ""),
-            "PATH_INFO": unquote(scope["path"]).encode("utf8").decode("latin1"),
+            "PATH_INFO": scope["path"].encode("utf8").decode("latin1"),  # already decoded once by the server
             "QUERY_STRING": scope["query_string"].decode("latin1"),
             "SERVER_PROTOCOL": f"HTTP/{scope.get('http_version', '1.1')}",
             "SERVER_NAME": (scope.get("server") or ("localhost", 80))[0],
@@ -54,12 +53,17 @@ class WSGIAdapter:
             "wsgi.multithread": True, "wsgi.multiprocess": False, "wsgi.run_once": False,
         }
         for k, v in scope["headers"]:
+            if b"_" in k:
+                continue  # WSGI folds '_' and '-' together: ignore ambiguous names (as nginx does)
             k, v = k.decode("latin1").upper().replace("-", "_"), v.decode("latin1")
             if k == "CONTENT_TYPE":
                 environ["CONTENT_TYPE"] = v
             elif k != "CONTENT_LENGTH":
                 environ["HTTP_" + k] = environ["HTTP_" + k] + "," + v if "HTTP_" + k in environ else v
 
+        peer = (scope.get("qpc") or {}).get("peer")
+        if peer:
+            environ["qpc.peer"] = peer  # verified caller; prefer this over the header
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         state = {"head": None}

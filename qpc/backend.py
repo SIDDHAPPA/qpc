@@ -27,7 +27,10 @@ def _try_oqs():
     if not _liboqs_present():
         return None
     try:
-        import oqs
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):  # liboqs-python prints a banner on import
+            import oqs
         if ("ML-KEM-768" in oqs.get_enabled_kem_mechanisms()
                 and "ML-DSA-65" in oqs.get_enabled_sig_mechanisms()):
             return oqs

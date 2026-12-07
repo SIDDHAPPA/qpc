@@ -12,3 +12,6 @@ class UntrustedPeer(QPCError):
 
 class KeyChanged(UntrustedPeer):
     """A known peer name now presents a different identity (possible MITM)."""
+
+class RevokedPeer(UntrustedPeer):
+    """The peer's key was revoked, rotated out, or expired."""

@@ -38,11 +38,11 @@ class Message:
 
 class Agent:
     def __init__(self, name: str = "default", *, passphrase: str | None = None,
-                 strict: bool = False, directory: str | None = None):
+                 strict: bool = False, directory: str | None = None, audit=None):
         d = directory or home()
-        self.name = name
+        self.name, self._dir, self._passphrase, self.audit = name, d, passphrase, audit
         self.identity = Identity.load_or_create(name, passphrase, d)
-        self.trust = TrustStore(f"{d}/trust.json", "strict" if strict else "tofu")
+        self.trust = TrustStore(f"{d}/trust.json", "strict" if strict else "tofu", audit)
         self._replay = ReplayCache()
 
     @property
@@ -53,6 +53,42 @@ class Agent:
     @property
     def fingerprint(self) -> str:
         return self.identity.fingerprint
+
+    # ---- key lifecycle -------------------------------------------------
+    def revocation_certificate(self, reason: str = "key compromised") -> bytes:
+        """Make this ready-to-publish certificate NOW and store it offline."""
+        from . import lifecycle
+        return lifecycle.make_revocation(self.identity, reason)
+
+    def rotate(self, grace_seconds: int = 7 * 86400) -> bytes:
+        """New keys now; returns a statement peers apply with `agent.apply()` so they follow
+        you. The old key keeps working for `grace_seconds`, then is refused. The old secret
+        key file is archived under <dir>/retired/ (delete it once the grace window ends)."""
+        import os
+        import shutil
+        from pathlib import Path
+        from . import lifecycle
+        old = self.identity
+        new = Identity.generate()
+        stmt = lifecycle.make_rotation(old, new, grace_seconds)
+        keyfile = Path(self._dir) / f"{self.name}.key"
+        retired = Path(self._dir) / "retired"
+        retired.mkdir(parents=True, exist_ok=True)
+        if keyfile.exists():
+            shutil.copy2(keyfile, retired / f"{old.fingerprint[:16]}.key")
+            os.chmod(retired / f"{old.fingerprint[:16]}.key", 0o600)
+        new.save(keyfile, self._passphrase)
+        self.identity = new
+        if self.audit:
+            self.audit.log("key.rotate", old=old.fingerprint, new=new.fingerprint, grace=grace_seconds)
+        return stmt
+
+    def revoke_peer(self, name_or_fp: str, reason: str = "revoked") -> str:
+        return self.trust.revoke(name_or_fp, reason)
+
+    def apply(self, statement: bytes) -> str:
+        """Apply a peer's revocation certificate or rotation statement."""
+        return self.trust.apply(statement)
 
     def add_peer(self, name: str, card: str) -> PublicIdentity:
         """Pin a peer's identity (do this over a channel you already trust)."""
@@ -85,5 +121,6 @@ class Agent:
         return await net.connect(host, port, self.identity, self.trust,
                                  server_name=server, expected_server=pub)
 
-    async def serve(self, handler, host: str = "127.0.0.1", port: int = 0):
-        return await net.serve(self.identity, handler, host, port, self.trust)
+    async def serve(self, handler, host: str = "127.0.0.1", port: int = 0,
+                    allow_unknown_clients: bool = False):
+        return await net.serve(self.identity, handler, host, port, self.trust, allow_unknown_clients)

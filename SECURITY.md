@@ -38,6 +38,16 @@ author self-review. Treat QPC as experimental until a qualified reviewer has gon
 | **API audit:** unknown identities cost a full signature verification before being rejected | **Fixed**: strict mode rejects unpinned callers before verifying |
 | **API audit:** unlimited concurrent requests/WebSockets per peer; unbounded WebSocket queue and message size | **Fixed**: `max_inflight_per_peer` (429), bounded queue, `max_ws_message` |
 | **API audit (example app):** `transfer_funds` accepted negative amounts and malformed JSON | **Fixed**: strict input validation |
+| **Fresh-context review F1** (confirmed): `x_qpc_peer` spoofs the verified identity on WSGI/Django-style apps (they fold `_` into `-`) | **Fixed**: normalised matching everywhere, `_` rejected in header names, WSGI ignores `_` names and exposes `environ["qpc.peer"]` |
+| **Review F2** (confirmed): a session id is visible in transit, so anyone could hold a peer's in-flight slots with half-sent requests (lock-out) | **Fixed**: slots counted only after the first authenticated frame; head/idle timeouts |
+| **Review F3** (confirmed): TCP `serve` defaulted to TOFU, pinning and persisting every stranger | **Fixed**: refuses unless strict or `allow_unknown_clients` (then open store) |
+| **Review F4/F5** (confirmed): sender-chosen envelope lifetime grew the replay cache without bound; cache keyed by `msg_id` alone | **Fixed**: lifetime cap (1 h), bounded heap-expiring cache that fails closed, keyed by (sender, msg_id) |
+| **Review F6** (confirmed): throwaway identities could churn out legit sessions on open servers | **Fixed**: LRU eviction, per-IP and global handshake rate limits |
+| **Review F7** (confirmed): WSGI adapter decoded the path twice (traversal/ACL bypass risk) | **Fixed** |
+| **Review F8**: WebSocket open record skipped input validation | **Fixed**: same validator as HTTP |
+| **Review F9**: session id was outside the signed handshake (on-path DoS) | **Fixed**: sid is inside the signed ServerHello |
+| **Review F10**: stateless replay protection is per-process memory (restart/multi-worker window ≈ ttl) | **Documented**: use the session mode (default) or a single worker for stateless envelopes |
+| **Review F11 + note**: low-order X25519 point raised a raw `ValueError`; TCP and HTTP records shared key material | **Fixed**: clean rejection; TCP keys are HKDF-separated from mux keys |
 | Error responses distinguish 401 (unknown session) from 403 (bad record) | Accepted: needed for session recovery; reveals only that a session id does not exist |
 | Pure-Python ML-KEM/ML-DSA are not constant-time | Mitigated by liboqs backend; fallback documented |
 | Python cannot zeroize key material | Open (language limitation) |
@@ -48,6 +58,14 @@ Broken authentication: hybrid-signed handshake, pinning, replay caches · Unrest
 per-peer limits, cheap pre-auth rejects (no global rate limiter yet: put one in front, e.g. per IP) ·
 Security misconfiguration: servers refuse TOFU unless explicitly allowed; plaintext gets 426 · SSRF/injection: inner request is validated, never used to build outbound URLs.
 Not covered: per-IP rate limiting, audit logging, key rotation/revocation workflow, mTLS-style cert lifecycle.
+
+## Review history
+1. Author self-review (above).
+2. **Fresh-context AI adversarial review** of commit `aeb7f81` (no break in handshake, KDF, AEAD or nonce
+   discipline; 11 findings in the HTTP/WSGI glue and resource limits, all fixed with regression tests in
+   `tests/test_review_findings.py`). This is a useful second pair of eyes but it is **not** a substitute for a
+   human cryptographer or a professional audit.
+3. Human / third-party review: **still outstanding**.
 
 ## Questions for an independent reviewer
 - Is binding the ClientHello signature to an *optional* expected server fingerprint sufficient against unknown-key-share

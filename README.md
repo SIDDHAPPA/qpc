@@ -104,6 +104,54 @@ Not supported by design: HTTP/2 server push (deprecated and removed from browser
 Still use TLS for the outer network hop where you can. See [SECURITY.md](SECURITY.md) for the threat model, the
 self-review log and the open questions an independent reviewer should answer.
 
+## Plug in without touching your code
+
+```bash
+# Secure ANY existing HTTP service (any language): front door that only pinned peers can pass
+qpc init server && qpc trust agent "<agent card>" --as server
+qpc serve --upstream http://127.0.0.1:8000 --as server --listen 0.0.0.0:8443 --audit audit.jsonl
+
+# Your unmodified client/SDK/curl talks plain HTTP to a local door that tunnels through QPC
+qpc proxy --to http://host:8443 --server server --as agent --listen 127.0.0.1:9000
+```
+The upstream sees the verified caller in `x-qpc-peer` (bind it to localhost; the sidecar is the trust boundary).
+
+## Agent-framework adapters
+
+```python
+# MCP server: one wrapper + optional per-tool authorisation by verified identity
+from qpc.adapters.mcp import protect, require_peer, client_factory, peer
+@mcp.tool()
+@require_peer(agent, "analyst")
+def add(a: int, b: int, ctx: Context) -> int: ...
+app = protect(mcp, agent)                       # serve with uvicorn/hypercorn/daphne
+
+# Any MCP client: official SDK, LangChain (langchain-mcp-adapters), Google ADK
+streamablehttp_client(url, httpx_client_factory=client_factory(me, SERVER_CARD))
+MultiServerMCPClient({"t": langchain_connection(me, SERVER_CARD, url)})
+McpToolset(connection_params=adk_connection_params(me, SERVER_CARD, url))
+
+# Plain REST tools for ADK / LangChain / Gemini function calling
+from qpc.adapters.tools import RemoteTools
+rt = RemoteTools(me, "https://host", SERVER_CARD)
+transfer = rt.function("transfer_funds", "Send money.", {"to": str, "amount": float})
+tools = [rt.adk(transfer)]    # or rt.langchain(transfer), or pass `transfer` directly
+```
+Flask/Bottle/Django-WSGI: `QPCMiddleware(WSGIAdapter(app), agent)`.
+
+## Key lifecycle and audit
+
+```python
+cert = agent.revocation_certificate("laptop stolen")  # make it NOW, keep it offline; publish if the key leaks
+stmt = agent.rotate(grace_seconds=7 * 86400)          # new keys; peers run peer_agent.apply(stmt)
+server_agent.apply(cert)  /  middleware.revoke(fp)    # refused immediately, live sessions are dropped
+log = AuditLog("audit.jsonl", key=SECRET)             # hash-chained (HMAC) JSON lines: who/what/when, no bodies or queries
+QPCMiddleware(app, agent, audit=log);  qpc audit-verify audit.jsonl --key-env AUDIT_KEY [--anchor <hash>]
+```
+CLI: `qpc rotate`, `qpc revoke-cert`, `qpc revoke <peer>`, `qpc apply` (statement on stdin).
+Revocation/rotation statements are signed (a revocation by the key itself, a rotation by both old and new key), so
+peers can apply them from any untrusted channel.
+
 ## What you get
 
 - **Sealed messages** (store-and-forward): encrypted to the recipient, signed by the sender,

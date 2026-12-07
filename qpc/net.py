@@ -64,8 +64,14 @@ async def connect(host: str, port: int, identity: Identity,
 
 async def serve(identity: Identity, handler: Callable[[SecureConnection], Awaitable[None]],
                 host: str = "127.0.0.1", port: int = 0,
-                trust: TrustStore | None = None) -> asyncio.base_events.Server:
+                trust: TrustStore | None = None,
+                allow_unknown_clients: bool = False) -> asyncio.base_events.Server:
     trust = trust or TrustStore.default()
+    if trust.mode != "strict":
+        if not allow_unknown_clients:
+            raise ValueError("TCP server would trust unknown clients (TOFU). Use a strict TrustStore / "
+                             "Agent(strict=True) with pinned peers, or pass allow_unknown_clients=True.")
+        trust = TrustStore(None, "open")  # accept anyone, pin and persist nobody
     replay = HelloReplayCache()
 
     async def on_client(r, w):
@@ -76,7 +82,7 @@ async def serve(identity: Identity, handler: Callable[[SecureConnection], Awaita
             await _write(w, reply)
             conn = SecureConnection(session, r, w)
             await handler(conn)
-        except (QPCError, asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+        except Exception:
             pass  # drop silently: never leak why a handshake failed
         finally:
             w.close()

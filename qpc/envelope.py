@@ -4,6 +4,7 @@ recipient, time-limited and replay-protected."""
 from __future__ import annotations
 
 import hashlib
+import heapq
 import os
 import time
 from dataclasses import dataclass
@@ -19,17 +20,32 @@ SIG_CTX = b"qpc-envelope-v1"
 SKEW = 60  # seconds of clock skew tolerated
 
 
-class ReplayCache:
-    def __init__(self):
-        self._seen: dict[bytes, float] = {}
+MAX_TTL = 3600  # an envelope may not claim validity longer than this
 
-    def check_and_add(self, msg_id: bytes, expires: float) -> None:
+
+class ReplayCache:
+    """Remembers (sender, msg_id) until expiry. Bounded: when full of UNEXPIRED entries it
+    refuses new messages (fail closed) rather than risk forgetting one and allowing a replay."""
+
+    def __init__(self, max_entries: int = 200_000):
+        self.max_entries = max_entries
+        self._seen: dict[tuple, float] = {}
+        self._heap: list[tuple[float, tuple]] = []
+
+    def check_and_add(self, sender: str | bytes, msg_id: bytes, expires: float) -> None:
         now = time.time()
-        for k in [k for k, e in self._seen.items() if e < now]:
-            del self._seen[k]
-        if msg_id in self._seen:
+        while self._heap and self._heap[0][0] < now:
+            _, k = heapq.heappop(self._heap)
+            if self._seen.get(k, 1e18) < now:
+                del self._seen[k]
+        key = (sender, msg_id)
+        if key in self._seen:
             raise ReplayError("message already processed")
-        self._seen[msg_id] = expires + SKEW
+        if len(self._seen) >= self.max_entries:
+            raise VerificationError("replay cache full; try again later")
+        exp = min(expires, now + MAX_TTL) + SKEW
+        self._seen[key] = exp
+        heapq.heappush(self._heap, (exp, key))
 
 
 @dataclass
@@ -72,12 +88,14 @@ def open_envelope(me: Identity, blob: bytes, trust: TrustStore,
     ts_i, exp_i, now = int.from_bytes(ts, "big"), int.from_bytes(exp, "big"), time.time()
     if ts_i > now + SKEW or exp_i + SKEW < now:
         raise VerificationError("envelope expired or from the future")
+    if exp_i - ts_i > MAX_TTL or exp_i > now + MAX_TTL + SKEW:
+        raise VerificationError("envelope lifetime too long")
     from . import sig
     if not sig.verify(sender.sig_pk, header + body, signature, SIG_CTX):
         raise VerificationError("bad signature")
     trust.check(sender, sender_name)
     if replay is not None:
-        replay.check_and_add(msg_id, exp_i)
+        replay.check_and_add(sender.fingerprint, msg_id, exp_i)
     key = me.decaps(kem_ct, hashlib.sha256(header).digest())
     try:
         pt = aead.decrypt(key, nonce, ct, header)
