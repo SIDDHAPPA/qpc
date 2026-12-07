@@ -169,3 +169,10 @@ peers can apply them from any untrusted channel.
 - "Plug in and it protects the system" holds only for traffic and messages that go through QPC.
   It does not secure your OS, prompts, or tools, and it won't retrofit existing TLS or SSH.
   Natural next steps: ASGI/MCP middleware, a TLS hybrid-group config guide, and a liboqs backend.
+
+
+## Sidecars relay WebSockets; live ADK example; durable replay protection
+
+- `qpc serve` / `qpc proxy` now relay WebSockets in both directions (text and binary, subprotocols, the verified peer is passed as `x-qpc-peer`). Needs `websockets`.
+- `examples/adk_over_qpc.py` runs a real Google ADK agent (Gemini on Vertex AI) whose tools are called over QPC.
+- One-shot sealed messages are replay-protected by a SQLite cache that persists across restarts and is shared by worker processes on the same host (`Agent(replay=...)` to override).

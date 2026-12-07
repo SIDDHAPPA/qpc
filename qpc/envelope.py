@@ -6,6 +6,8 @@ from __future__ import annotations
 import hashlib
 import heapq
 import os
+import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 
@@ -46,6 +48,58 @@ class ReplayCache:
         exp = min(expires, now + MAX_TTL) + SKEW
         self._seen[key] = exp
         heapq.heappush(self._heap, (exp, key))
+
+
+class SqliteReplayCache:
+    """Same contract as ReplayCache, but durable and shared: survives restarts and is safe
+    across several worker processes using the same file (SQLite takes a write lock per check,
+    so two processes cannot both accept the same message). Fails closed on any storage error."""
+
+    def __init__(self, path: str, max_entries: int = 1_000_000):
+        self.max_entries = max_entries
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.close(fd)
+        self._db = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+        self._lock = threading.Lock()
+        for attempt in range(100):  # several workers may open a fresh file at once
+            try:
+                with self._lock:
+                    self._db.execute("PRAGMA journal_mode=WAL")
+                    self._db.execute("PRAGMA synchronous=FULL")
+                    self._db.execute("CREATE TABLE IF NOT EXISTS seen (k BLOB PRIMARY KEY, exp REAL NOT NULL)")
+                    self._db.execute("CREATE INDEX IF NOT EXISTS seen_exp ON seen(exp)")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 99:
+                    raise
+                time.sleep(0.05)
+
+    def check_and_add(self, sender: str | bytes, msg_id: bytes, expires: float) -> None:
+        now = time.time()
+        s = sender.encode() if isinstance(sender, str) else sender
+        key = hashlib.sha256(len(s).to_bytes(4, "big") + s + msg_id).digest()
+        exp = min(expires, now + MAX_TTL) + SKEW
+        try:
+            with self._lock:
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    self._db.execute("DELETE FROM seen WHERE exp < ?", (now,))
+                    if self._db.execute("SELECT 1 FROM seen WHERE k=?", (key,)).fetchone():
+                        self._db.execute("ROLLBACK")
+                        raise ReplayError("message already processed")
+                    if self._db.execute("SELECT COUNT(*) FROM seen").fetchone()[0] >= self.max_entries:
+                        self._db.execute("ROLLBACK")
+                        raise VerificationError("replay cache full; try again later")
+                    self._db.execute("INSERT INTO seen VALUES (?,?)", (key, exp))
+                    self._db.execute("COMMIT")
+                except sqlite3.Error:
+                    self._db.execute("ROLLBACK")
+                    raise
+        except sqlite3.Error as e:
+            raise VerificationError("replay cache unavailable; refusing (fail closed)") from e
+
+    def close(self) -> None:
+        self._db.close()
 
 
 @dataclass

@@ -46,7 +46,7 @@ author self-review. Treat QPC as experimental until a qualified reviewer has gon
 | **Review F7** (confirmed): WSGI adapter decoded the path twice (traversal/ACL bypass risk) | **Fixed** |
 | **Review F8**: WebSocket open record skipped input validation | **Fixed**: same validator as HTTP |
 | **Review F9**: session id was outside the signed handshake (on-path DoS) | **Fixed**: sid is inside the signed ServerHello |
-| **Review F10**: stateless replay protection is per-process memory (restart/multi-worker window ≈ ttl) | **Documented**: use the session mode (default) or a single worker for stateless envelopes |
+| **Review F10**: stateless replay protection is per-process memory (restart/multi-worker window ≈ ttl) | **Fixed**: `Agent` now uses a durable SQLite replay cache (`<dir>/<name>.replay.db`, 0600) that survives restarts and is shared by all worker processes on one host; it fails closed on storage errors. Workers on *different hosts* need a shared file system, or a custom cache with the same `check_and_add` method |
 | **Review F11 + note**: low-order X25519 point raised a raw `ValueError`; TCP and HTTP records shared key material | **Fixed**: clean rejection; TCP keys are HKDF-separated from mux keys |
 | Error responses distinguish 401 (unknown session) from 403 (bad record) | Accepted: needed for session recovery; reveals only that a session id does not exist |
 | Pure-Python ML-KEM/ML-DSA are not constant-time | Mitigated by liboqs backend; fallback documented |

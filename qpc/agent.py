@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import envelope, net
-from .envelope import ReplayCache
+from .envelope import ReplayCache, SqliteReplayCache
 from .identity import Identity, PublicIdentity, home
 from .trust import TrustStore
 
@@ -38,12 +38,14 @@ class Message:
 
 class Agent:
     def __init__(self, name: str = "default", *, passphrase: str | None = None,
-                 strict: bool = False, directory: str | None = None, audit=None):
+                 strict: bool = False, directory: str | None = None, audit=None,
+                 replay=None):
         d = directory or home()
         self.name, self._dir, self._passphrase, self.audit = name, d, passphrase, audit
         self.identity = Identity.load_or_create(name, passphrase, d)
         self.trust = TrustStore(f"{d}/trust.json", "strict" if strict else "tofu", audit)
-        self._replay = ReplayCache()
+        # durable + multi-process safe by default; pass replay=ReplayCache() for in-memory only
+        self._replay = replay if replay is not None else SqliteReplayCache(f"{d}/{name}.replay.db")
 
     @property
     def card(self) -> str:

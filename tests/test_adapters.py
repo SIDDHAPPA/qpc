@@ -227,3 +227,41 @@ def test_cli_serve_and_proxy_commands(tmp_path):
         for p in procs:
             p.terminate()
         L.stop()
+
+
+def test_sidecars_relay_websockets_both_directions(agents):
+    """plain ws client -> `qpc proxy` -> QPC -> `qpc serve` -> plain ws service; peer is verified."""
+    import websockets
+    from starlette.routing import WebSocketRoute
+    from qpc.asgi import QPCMiddleware
+    srv, cli = agents
+
+    async def echo_ws(ws):
+        await ws.accept()
+        await ws.send_text("peer:" + (ws.headers.get("x-qpc-peer") or ""))
+        while True:
+            m = await ws.receive()
+            if m["type"] == "websocket.disconnect":
+                return
+            if m.get("text") is not None:
+                await ws.send_text("echo:" + m["text"])
+            else:
+                await ws.send_bytes(m["bytes"][::-1])
+    legacy = Live(Starlette(routes=[WebSocketRoute("/ws", echo_ws)]))
+    front = Live(QPCMiddleware(upstream_app(legacy.url), srv))
+    proxy = Live(local_proxy_app(cli, front.url, "srv"))
+
+    async def go():
+        async with websockets.connect(proxy.url.replace("http", "ws") + "/ws?x=1") as w:
+            assert await w.recv() == "peer:" + cli.fingerprint
+            await w.send("hi"); assert await w.recv() == "echo:hi"
+            await w.send(b"abc"); assert await w.recv() == b"cba"
+            await w.send(b"z" * 500_000); assert len(await w.recv()) == 500_000
+        with pytest.raises(Exception):  # direct plaintext ws to the front door is refused
+            async with websockets.connect(front.url.replace("http", "ws") + "/ws") as w:
+                await w.recv()
+    try:
+        asyncio.run(go())
+    finally:
+        for l in (proxy, front, legacy):
+            l.stop()

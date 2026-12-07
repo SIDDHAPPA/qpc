@@ -214,3 +214,58 @@ def test_tcp_session_keys_are_domain_separated_from_mux_keys():
     cli = hs.finish(reply)
     assert cli.c2s != cli._send_key and cli.s2c != cli._recv_key      # TCP records never reuse mux keys
     assert srv.open(cli.seal(b"x")) == b"x"
+
+
+def test_sqlite_replay_cache_is_durable_and_shared(tmp_path):
+    import multiprocessing as mp, time
+    from qpc.envelope import SqliteReplayCache
+    from qpc.errors import ReplayError
+    path = str(tmp_path / "r.db")
+    a = SqliteReplayCache(path)
+    a.check_and_add("fp", b"m1", time.time() + 60)
+    with pytest.raises(ReplayError):
+        a.check_and_add("fp", b"m1", time.time() + 60)
+    a.close()
+    b = SqliteReplayCache(path)                       # "restart": still remembered
+    with pytest.raises(ReplayError):
+        b.check_and_add("fp", b"m1", time.time() + 60)
+    b.check_and_add("fp", b"m2", time.time() + 60)
+    with pytest.raises(ReplayError):                  # sender is part of the key
+        b.check_and_add("fp", b"m2", time.time() + 60)
+    b.check_and_add("other", b"m2", time.time() + 60)
+    small = SqliteReplayCache(str(tmp_path / "s.db"), max_entries=2)
+    small.check_and_add("a", b"1", time.time() + 60); small.check_and_add("a", b"2", time.time() + 60)
+    with pytest.raises(Exception, match="full"):
+        small.check_and_add("a", b"3", time.time() + 60)
+
+
+def _race(path, q):
+    from qpc.envelope import SqliteReplayCache
+    from qpc.errors import ReplayError
+    c, ok = SqliteReplayCache(path), 0
+    for i in range(200):
+        try:
+            c.check_and_add("fp", i.to_bytes(4, "big"), time.time() + 60); ok += 1
+        except ReplayError:
+            pass
+    q.put(ok)
+
+
+def test_two_processes_cannot_both_accept_one_message(tmp_path):
+    import multiprocessing as mp
+    path, q = str(tmp_path / "r.db"), mp.Queue()
+    ps = [mp.Process(target=_race, args=(path, q)) for _ in range(3)]
+    [p.start() for p in ps]; [p.join(60) for p in ps]
+    assert sum(q.get() for _ in ps) == 200            # each of 200 ids accepted exactly once
+
+
+def test_agent_replay_survives_restart(tmp_path):
+    from qpc import Agent
+    from qpc.errors import ReplayError
+    d = str(tmp_path)
+    a, b = Agent("a", directory=d), Agent("b", directory=d)
+    blob = b.seal(a.card, b"hello")
+    assert a.open(blob).data == b"hello"
+    a2 = Agent("a", directory=d)                      # new process / restart
+    with pytest.raises(ReplayError):
+        a2.open(blob)
