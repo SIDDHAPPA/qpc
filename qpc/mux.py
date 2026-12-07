@@ -11,6 +11,7 @@ HTTP request/response costs just AES-256-GCM:
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -24,6 +25,7 @@ from .errors import QPCError, ReplayError, VerificationError
 WINDOW = 4096
 MAX_FRAME = 17 * 1024 * 1024
 SID_LEN = 16
+HDR_LEN = SID_LEN + 8 + 1  # sid | counter | mode byte (R = one record, S = framed stream)
 
 
 def _req_nonce(ctr: int) -> bytes:
@@ -35,25 +37,36 @@ def _res_nonce(i: int, ctr: int) -> bytes:
 
 
 class FrameWriter:
-    def __init__(self, key: bytes, sid: bytes, ctr: int):
-        self._aead, self._aad, self._ctr, self._i = AESGCM(key), b"res" + sid + ctr.to_bytes(8, "big"), ctr, 0
+    """Encrypts a sequence of frames. `label` separates directions/uses (b"res", b"up")."""
 
-    def frame(self, data: bytes, final: bool = False) -> bytes:
-        if self._i >= 2**32:
+    def __init__(self, key: bytes, sid: bytes, ctr: int, label: bytes = b"res"):
+        self._aead, self._ctr, self._i = AESGCM(key), ctr, 0
+        self._aad = label + sid + ctr.to_bytes(8, "big")
+
+    def _seal(self, flag: bytes, data: bytes) -> bytes:
+        if self._i >= 2**32 - 1:
             raise QPCError("stream too long")
-        ct = self._aead.encrypt(_res_nonce(self._i, self._ctr),
-                                (b"\x01" if final else b"\x00") + data, self._aad)
+        ct = self._aead.encrypt(_res_nonce(self._i, self._ctr), flag + data, self._aad)
         self._i += 1
         return len(ct).to_bytes(4, "big") + ct
 
+    def frame(self, data: bytes, final: bool = False) -> bytes:
+        return self._seal(b"\x01" if final else b"\x00", data)
+
+    def trailers(self, headers: list) -> bytes:
+        return self._seal(b"\x02", json.dumps(headers).encode())
+
 
 class FrameReader:
-    def __init__(self, key: bytes, sid: bytes, ctr: int):
-        self._aead, self._aad, self._ctr, self._i = AESGCM(key), b"res" + sid + ctr.to_bytes(8, "big"), ctr, 0
+    def __init__(self, key: bytes, sid: bytes, ctr: int, label: bytes = b"res"):
+        self._aead, self._ctr, self._i = AESGCM(key), ctr, 0
+        self._aad = label + sid + ctr.to_bytes(8, "big")
         self._buf = bytearray()
         self.done = False
+        self.trailers: list | None = None
 
     def feed(self, data: bytes) -> list[tuple[bool, bytes]]:
+        """Returns [(is_final, payload)]. Trailer frames are stored in `.trailers`."""
         self._buf += data
         out = []
         while len(self._buf) >= 4:
@@ -71,9 +84,17 @@ class FrameReader:
             except Exception as e:
                 raise VerificationError("stream frame failed authentication") from e
             self._i += 1
-            self.done = pt[:1] == b"\x01"
+            flag = pt[:1]
+            if flag == b"\x02":
+                self.trailers = json.loads(pt[1:])
+                continue
+            self.done = flag == b"\x01"
             out.append((self.done, pt[1:]))
         return out
+
+    @property
+    def started(self) -> bool:
+        return self._i > 0
 
     def check_complete(self) -> None:
         if not self.done:
@@ -128,7 +149,18 @@ class ClientMux(_Mux):
         if ctr >= 2**32:
             raise QPCError("session exhausted")
         cb = ctr.to_bytes(8, "big")
-        return self.sid + cb + self._aead.encrypt(_req_nonce(ctr), plain, b"req" + self.sid + cb), ctr
+        return self.sid + cb + b"R" + self._aead.encrypt(
+            _req_nonce(ctr), plain, b"reqR" + self.sid + cb), ctr
+
+    def next_ctr(self) -> int:
+        with self._lock:
+            ctr, self._ctr = self._ctr, self._ctr + 1
+        if ctr >= 2**32:
+            raise QPCError("session exhausted")
+        return ctr
+
+    def upload_writer(self, ctr: int) -> FrameWriter:
+        return FrameWriter(self._c2s, self.sid, ctr, b"up")
 
     def reader(self, ctr: int) -> FrameReader:
         return FrameReader(self._s2c, self.sid, ctr)
@@ -143,24 +175,36 @@ class ServerMux(_Mux):
         self._aead = AESGCM(self._c2s)
         self._max, self._seen = -1, set()
 
-    def open_request(self, blob: bytes) -> tuple[int, bytes]:
-        if len(blob) < SID_LEN + 8 + 16 or blob[:SID_LEN] != self.sid:
-            raise VerificationError("bad request record")
-        cb = blob[SID_LEN:SID_LEN + 8]
-        ctr = int.from_bytes(cb, "big")
+    def precheck(self, ctr: int) -> None:
         if ctr + WINDOW <= self._max or ctr in self._seen:
             raise ReplayError("request replayed or too old")
-        try:
-            pt = self._aead.decrypt(_req_nonce(ctr), blob[SID_LEN + 8:], b"req" + self.sid + cb)
-        except Exception as e:
-            raise VerificationError("request failed authentication") from e
+
+    def commit(self, ctr: int) -> None:
+        """Mark a counter used. Call only after something under it authenticated."""
+        self.precheck(ctr)
         self._seen.add(ctr)
         if ctr > self._max:
             self._max = ctr
             if len(self._seen) > 2 * WINDOW:
                 self._seen = {c for c in self._seen if c + WINDOW > self._max}
         self.last_used = time.time()
+
+    def open_request(self, blob: bytes) -> tuple[int, bytes]:
+        """Single-record request (mode R)."""
+        if len(blob) < HDR_LEN + 16 or blob[:SID_LEN] != self.sid or blob[SID_LEN + 8:HDR_LEN] != b"R":
+            raise VerificationError("bad request record")
+        cb = blob[SID_LEN:SID_LEN + 8]
+        ctr = int.from_bytes(cb, "big")
+        self.precheck(ctr)
+        try:
+            pt = self._aead.decrypt(_req_nonce(ctr), blob[HDR_LEN:], b"reqR" + self.sid + cb)
+        except Exception as e:
+            raise VerificationError("request failed authentication") from e
+        self.commit(ctr)
         return ctr, pt
+
+    def upload_reader(self, ctr: int) -> FrameReader:
+        return FrameReader(self._c2s, self.sid, ctr, b"up")
 
     def writer(self, ctr: int) -> FrameWriter:
         return FrameWriter(self._s2c, self.sid, ctr)

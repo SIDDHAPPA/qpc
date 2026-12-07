@@ -28,6 +28,23 @@ SKEW = 60
 MAX_RECORDS = 2**32
 
 
+class HelloReplayCache:
+    """Rejects a ClientHello seen twice inside the freshness window, so a
+    recorded hello can't be replayed to burn server session slots."""
+
+    def __init__(self):
+        self._seen: dict[bytes, float] = {}
+
+    def check_and_add(self, hello: bytes) -> None:
+        now = time.time()
+        for k in [k for k, e in self._seen.items() if e < now]:
+            del self._seen[k]
+        h = hashlib.sha256(hello).digest()
+        if h in self._seen:
+            raise VerificationError("client hello replayed")
+        self._seen[h] = now + 2 * SKEW
+
+
 class Session:
     """Established channel: ordered, authenticated, encrypted records."""
 
@@ -101,7 +118,8 @@ class ClientHandshake:
 
 
 def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
-                  client_name: str | None = None) -> tuple[bytes, Session]:
+                  client_name: str | None = None,
+                  replay: HelloReplayCache | None = None) -> tuple[bytes, Session]:
     try:
         body, signature = unpack(client_hello, 2)
         magic, cpub, epk, _nonce, ts, efp = unpack(body, 6)
@@ -117,6 +135,8 @@ def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
     if not sig.verify(client.sig_pk, body, signature, CH_CTX):
         raise VerificationError("bad client signature")
     trust.check(client, client_name)
+    if replay is not None:
+        replay.check_and_add(client_hello)  # after signature check: forgeries can't fill it
     ct, ss = kem.encaps(epk, hashlib.sha256(client_hello).digest())
     sh_body = pack(b"QPCS1", me.public.to_bytes(), ct)
     reply = pack(sh_body, me.sign(client_hello + sh_body, SH_CTX))

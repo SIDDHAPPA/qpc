@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from typing import Awaitable, Callable
 
-from .channel import ClientHandshake, Session, server_accept
+from .channel import ClientHandshake, HelloReplayCache, Session, server_accept
 from .errors import QPCError
 from .identity import Identity, PublicIdentity
 from .trust import TrustStore
@@ -66,12 +66,13 @@ async def serve(identity: Identity, handler: Callable[[SecureConnection], Awaita
                 host: str = "127.0.0.1", port: int = 0,
                 trust: TrustStore | None = None) -> asyncio.base_events.Server:
     trust = trust or TrustStore.default()
+    replay = HelloReplayCache()
 
     async def on_client(r, w):
         conn = None
         try:
             hello = await asyncio.wait_for(_read(r), HANDSHAKE_TIMEOUT)
-            reply, session = server_accept(identity, trust, hello)
+            reply, session = server_accept(identity, trust, hello, replay=replay)
             await _write(w, reply)
             conn = SecureConnection(session, r, w)
             await handler(conn)

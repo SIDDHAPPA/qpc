@@ -93,8 +93,16 @@ HTTP request/response is just AES-256-GCM:
 - Tested against Starlette, FastAPI, Quart, Litestar, Django (ASGI) and a hand-written raw ASGI app, over real uvicorn servers
   with the sync httpx transport, async transport and stdlib client.
 
-Remaining limits: request bodies are buffered (no streaming uploads, 8 MB default cap); WSGI-only apps aren't supported
-(wrap with an ASGI adapter); HTTP/2 server push and trailers aren't carried. Still use TLS for the outer network hop if you can.
+- **Streaming uploads**: bodies over 256 KB, or any generator/async-iterator body, go up as framed AEAD streams and are
+  never buffered by QPC (cap: `max_upload`, default 1 GiB). A truncated or tampered upload is never answered as success.
+- **Trailers**: ASGI response trailers are carried (`StreamResponse.trailers`, `qpc.http.trailers(httpx_response)`).
+- **WSGI apps** (Flask, Bottle ...): `QPCMiddleware(WSGIAdapter(flask_app), agent)` (`qpc.wsgi`). Request bodies are
+  buffered to a temp file (WSGI is synchronous); responses stream.
+- Tested servers: uvicorn, Hypercorn, Daphne. Tested MCP SDK 1.x in JSON **and** SSE modes on one handshake.
+
+Not supported by design: HTTP/2 server push (deprecated and removed from browsers; there is nothing to carry).
+Still use TLS for the outer network hop where you can. See [SECURITY.md](SECURITY.md) for the threat model, the
+self-review log and the open questions an independent reviewer should answer.
 
 ## What you get
 

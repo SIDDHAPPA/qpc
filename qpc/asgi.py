@@ -21,8 +21,8 @@ import time
 from . import mux as _mux
 from ._wire import pack
 from .agent import Agent
-from .channel import server_accept
-from .errors import QPCError
+from .channel import HelloReplayCache, server_accept
+from .errors import QPCError, VerificationError
 
 QPC_TYPE = b"application/qpc"
 WELL_KNOWN = "/.well-known/qpc"
@@ -36,14 +36,16 @@ HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive"
 class QPCMiddleware:
     def __init__(self, app, agent: Agent, *, require: bool = True,
                  allow_unknown_clients: bool = False, max_body: int = 8 * 1024 * 1024,
-                 session_ttl: float = 3600, max_sessions: int = 10_000):
+                 session_ttl: float = 3600, max_sessions: int = 10_000,
+                 max_upload: int = 1 << 30):
         if agent.trust.mode != "strict" and not allow_unknown_clients:
             raise ValueError(
                 "server agent trusts unknown clients (TOFU). Use Agent(..., strict=True) "
                 "and agent.add_peer() for each allowed client, or pass "
                 "allow_unknown_clients=True to accept anyone who can reach you.")
         self.app, self.agent, self.require, self.max_body = app, agent, require, max_body
-        self.session_ttl, self.max_sessions = session_ttl, max_sessions
+        self.session_ttl, self.max_sessions, self.max_upload = session_ttl, max_sessions, max_upload
+        self._hello_replay = HelloReplayCache()
         self._sessions: collections.OrderedDict[bytes, _mux.ServerMux] = collections.OrderedDict()
 
     async def __call__(self, scope, receive, send):
@@ -119,7 +121,7 @@ class QPCMiddleware:
             return
         try:
             reply, sess = await asyncio.to_thread(server_accept, self.agent.identity,
-                                                  self.agent.trust, body)
+                                                  self.agent.trust, body, None, self._hello_replay)
         except Exception:
             return await _respond(send, 403, b"text/plain", b"rejected")
         sid = _mux.new_sid()
@@ -129,74 +131,165 @@ class QPCMiddleware:
 
 
     async def _mux_request(self, scope, receive, send):
-        body = await self._read_body(receive, send)
-        if body is None:
-            return
-        m = self._sessions.get(body[:_mux.SID_LEN])
+        # --- read just enough of the body to learn the session and mode ----
+        buf = bytearray()
+        more = True
+        while len(buf) < _mux.HDR_LEN and more:
+            ev = await receive()
+            if ev["type"] != "http.request":
+                return
+            buf += ev.get("body", b"")
+            more = ev.get("more_body", False)
+        if len(buf) < _mux.HDR_LEN:
+            return await _respond(send, 403, b"text/plain", b"rejected")
+        m = self._sessions.get(bytes(buf[:_mux.SID_LEN]))
         if m is None or time.time() - m.created > self.session_ttl:
             return await _respond(send, 401, b"text/plain", b"unknown session")
-        try:
-            ctr, plain = m.open_request(body)
-            req = json.loads(plain)
-            inner = _inner_scope(scope, req, m.peer.fingerprint)
-            payload = base64.b64decode(req.get("b", ""))
-        except Exception:
-            return await _respond(send, 403, b"text/plain", b"rejected")
-
-        w = m.writer(ctr)
+        mode = bytes(buf[_mux.SID_LEN + 8:_mux.HDR_LEN])
+        ctr = int.from_bytes(buf[_mux.SID_LEN:_mux.SID_LEN + 8], "big")
         disconnected = asyncio.Event()
-        sent_body = False
+        bodyq: asyncio.Queue = asyncio.Queue()
+        aborted = False
+        tasks = []
 
-        async def watch():  # outer client went away -> tell the app
+        async def watch():  # outer connection closed -> tell the app
             while True:
-                msg = await receive()
-                if msg["type"] == "http.disconnect":
+                ev = await receive()
+                if ev["type"] == "http.disconnect":
                     disconnected.set()
                     return
 
+        try:
+            if mode == b"R":
+                while more:
+                    ev = await receive()
+                    if ev["type"] != "http.request":
+                        return
+                    buf += ev.get("body", b"")
+                    more = ev.get("more_body", False)
+                    if len(buf) > self.max_body:
+                        return await _respond(send, 413, b"text/plain", b"too large")
+                ctr, plain = m.open_request(bytes(buf))
+                req = json.loads(plain)
+                bodyq.put_nowait(base64.b64decode(req.get("b", "")))
+                bodyq.put_nowait(None)
+                tasks.append(asyncio.create_task(watch()))
+            elif mode == b"S":
+                m.precheck(ctr)
+                reader = m.upload_reader(ctr)
+                pending = [bytes(buf[_mux.HDR_LEN:])]
+                head = None
+                while head is None:  # feed until the head frame authenticates
+                    if not pending:
+                        if not more:
+                            raise VerificationError("upload ended before head frame")
+                        ev = await receive()
+                        if ev["type"] != "http.request":
+                            return
+                        more = ev.get("more_body", False)
+                        pending.append(ev.get("body", b""))
+                    for final, data in reader.feed(pending.pop(0)):
+                        if head is None:
+                            head = json.loads(data)
+                            m.commit(ctr)  # authenticated: burn the counter
+                        else:
+                            bodyq.put_nowait(data) if data else None
+                            if final:
+                                bodyq.put_nowait(None)
+                req = head
+                total = 0
+
+                async def pump():  # keep decrypting the upload while the app runs
+                    nonlocal more, aborted, total
+                    try:
+                        while more or pending:
+                            if not pending:
+                                ev = await receive()
+                                if ev["type"] != "http.request":
+                                    raise VerificationError("client went away mid-upload")
+                                more = ev.get("more_body", False)
+                                pending.append(ev.get("body", b""))
+                            for final, data in reader.feed(pending.pop(0)):
+                                total += len(data)
+                                if total > self.max_upload:
+                                    raise VerificationError("upload too large")
+                                if data:
+                                    bodyq.put_nowait(data)
+                                if final:
+                                    bodyq.put_nowait(None)
+                        reader.check_complete()
+                        await watch()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        aborted = True  # bad/truncated upload: app sees a disconnect
+                        disconnected.set()
+                        bodyq.put_nowait(None)
+                tasks.append(asyncio.create_task(pump()))
+            else:
+                raise VerificationError("unknown mode")
+            inner = _inner_scope(scope, req, m.peer.fingerprint)
+        except Exception:
+            for t_ in tasks:
+                t_.cancel()
+            return await _respond(send, 403, b"text/plain", b"rejected")
+
+        w = m.writer(ctr)
         first = True
 
-        async def emit(frame: bytes, more: bool):
+        async def emit(frame: bytes, more_: bool):
             nonlocal first
             if first:
                 first = False
                 await send({"type": "http.response.start", "status": 200,
                             "headers": [(b"content-type", STREAM_TYPE), (b"cache-control", b"no-store"),
                                         (b"x-accel-buffering", b"no")]})
-            await send({"type": "http.response.body", "body": frame, "more_body": more})
+            await send({"type": "http.response.body", "body": frame, "more_body": more_})
 
-        delivered = False
+        ended = False
 
         async def inner_receive():
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": payload, "more_body": False}
+            nonlocal ended
+            if not ended:
+                chunk = await bodyq.get()
+                if chunk is not None:
+                    return {"type": "http.request", "body": chunk, "more_body": True}
+                ended = True
+                return {"type": "http.request", "body": b"", "more_body": False}
             await disconnected.wait()
             return {"type": "http.disconnect"}
 
-        started = False
-        finished = False
+        started = finished = want_trailers = False
+
+        async def finish():
+            nonlocal finished
+            finished = True
+            if aborted:  # damaged/truncated upload: never end the stream cleanly
+                return
+            await emit(w.frame(b"", final=True), False)
+            disconnected.set()  # like a real server: response over => connection over
 
         async def inner_send(msg):
-            nonlocal started, finished
-            if msg["type"] == "http.response.start" and not started:
+            nonlocal started, want_trailers
+            kind = msg["type"]
+            if kind == "http.response.start" and not started:
                 started = True
-                head = json.dumps({"s": msg["status"], "h": [
+                want_trailers = bool(msg.get("trailers"))
+                head_ = json.dumps({"s": msg["status"], "h": [
                     [k.decode("latin1"), v.decode("latin1")] for k, v in msg.get("headers", [])
                     if k.lower() not in (b"content-length", b"transfer-encoding")]}).encode()
-                await emit(w.frame(head), True)
-            elif msg["type"] == "http.response.body" and started and not finished:
+                await emit(w.frame(head_), True)
+            elif kind == "http.response.body" and started and not finished:
                 if msg.get("body"):
                     await emit(w.frame(msg["body"]), True)
-                if not msg.get("more_body"):
-                    # response complete: close the stream now and, like a real server,
-                    # tell the app the connection is over (some frameworks wait for it)
-                    finished = True
-                    await emit(w.frame(b"", final=True), False)
-                    disconnected.set()
+                if not msg.get("more_body") and not want_trailers:
+                    await finish()
+            elif kind == "http.response.trailers" and started and not finished:
+                await emit(w.trailers([[k.decode("latin1"), v.decode("latin1")]
+                                       for k, v in msg.get("headers", [])]), True)
+                if not msg.get("more_trailers"):
+                    await finish()
 
-        watcher = asyncio.create_task(watch())
         try:
             try:
                 await self.app(inner, inner_receive, inner_send)
@@ -208,14 +301,17 @@ class QPCMiddleware:
             if not started:  # app returned without responding
                 started = True
                 await emit(w.frame(json.dumps({"s": 500, "h": []}).encode()), True)
-            if not finished:
-                finished = True
-                await emit(w.frame(b"", final=True), False)
+            if not finished and not aborted:
+                await finish()
+            elif aborted and not first:
+                await emit(b"", False)  # end WITHOUT a final frame: client sees truncation
+            elif aborted:
+                await _respond(send, 400, b"text/plain", b"bad upload")
         except Exception:
             pass  # outer connection died mid-stream
         finally:
-            watcher.cancel()
-
+            for t_ in tasks:
+                t_.cancel()
 
     async def _ws(self, scope, receive, send):
         first = await receive()
@@ -323,7 +419,7 @@ def _inner_scope(scope, req: dict, peer_fp: str) -> dict:
             "raw_path": path.encode(), "query_string": query.encode(),
             "root_path": scope.get("root_path", ""), "headers": hdrs,
             "server": scope.get("server"), "client": scope.get("client"),
-            "extensions": {}, "state": dict(scope.get("state", {})),
+            "extensions": {"http.response.trailers": {}}, "state": dict(scope.get("state", {})),
             "qpc": {"peer": peer_fp}}
 
 

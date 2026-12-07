@@ -12,7 +12,7 @@ license = { file = "LICENSE" }
 dependencies = ["cryptography>=42", "kyber-py>=1.0", "dilithium-py>=1.0"]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx>=0.27", "websockets>=13", "starlette", "uvicorn", "fastapi", "quart", "litestar", "django"]
+dev = ["pytest", "httpx>=0.27", "websockets>=13", "starlette", "uvicorn", "fastapi", "quart", "litestar", "django", "flask", "hypercorn", "daphne", "mcp<2"]
 oqs = ["liboqs-python>=0.12"]
 http = ["httpx>=0.27", "websockets>=13"]
 

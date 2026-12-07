@@ -19,7 +19,7 @@ from . import mux as _mux
 from ._wire import unpack
 from .asgi import HELLO_PATH, HOP, QPC_TYPE, REQ_PATH, WELL_KNOWN
 from .channel import ClientHandshake
-from .errors import UntrustedPeer, VerificationError
+from .errors import QPCError, UntrustedPeer, VerificationError
 from .identity import PublicIdentity
 
 ENDPOINT = "/__qpc__"
@@ -79,7 +79,10 @@ class _Urllib:
 
 
     def post_stream(self, url, body):
-        req = urllib.request.Request(url, body, {"Content-Type": QPC_TYPE.decode()})
+        hdrs = {"Content-Type": QPC_TYPE.decode()}
+        if not isinstance(body, (bytes, bytearray)):
+            hdrs["Transfer-Encoding"] = "chunked"  # streamed upload
+        req = urllib.request.Request(url, body, hdrs)
         try:
             r = urllib.request.urlopen(req, timeout=60)
         except urllib.error.HTTPError as e:
@@ -127,14 +130,50 @@ def _mux_request(mux: _mux.ClientMux, method: str, target: str, headers, body: b
     return mux.seal_request(plain)
 
 
+FRAME_CHUNK = 1 << 20
+UPLOAD_THRESHOLD = 256 * 1024  # bigger bodies are sent as a stream of frames
+
+
+def _upload_head(method: str, target: str, headers) -> bytes:
+    return json.dumps({"m": method, "p": target,
+                       "h": [[k, v] for k, v in headers if k.lower() not in HOP]}).encode()
+
+
+def _upload_frames(mux: _mux.ClientMux, ctr: int, method, target, headers, chunks):
+    """Sync generator: wire bytes of a streamed (mode S) request."""
+    w = mux.upload_writer(ctr)
+    yield mux.sid + ctr.to_bytes(8, "big") + b"S"
+    yield w.frame(_upload_head(method, target, headers))
+    for c in chunks:
+        for i in range(0, len(c), FRAME_CHUNK):
+            yield w.frame(bytes(c[i:i + FRAME_CHUNK]))
+    yield w.frame(b"", final=True)
+
+
+async def _aupload_frames(mux: _mux.ClientMux, ctr: int, method, target, headers, chunks):
+    w = mux.upload_writer(ctr)
+    yield mux.sid + ctr.to_bytes(8, "big") + b"S"
+    yield w.frame(_upload_head(method, target, headers))
+    async for c in chunks:
+        for i in range(0, len(c), FRAME_CHUNK):
+            yield w.frame(bytes(c[i:i + FRAME_CHUNK]))
+    yield w.frame(b"", final=True)
+
+
 @dataclass
 class StreamResponse:
     status: int
     headers: list
     chunks: object  # iterator of plaintext body chunks
+    reader: object = None
 
     def read(self) -> Response:
         return Response(self.status, self.headers, b"".join(self.chunks))
+
+    @property
+    def trailers(self) -> list | None:
+        """HTTP trailers, available once the body has been fully consumed."""
+        return self.reader.trailers if self.reader else None
 
 
 class SecureHTTPClient:
@@ -170,31 +209,40 @@ class SecureHTTPClient:
             return self._mux
 
     def stream(self, method: str, path: str, *, json_body=None, body: bytes = b"",
-               headers=()) -> StreamResponse:
-        """Open a response whose body is decrypted incrementally (SSE etc.)."""
+               headers=(), body_iter=None) -> StreamResponse:
+        """Open a response whose body is decrypted incrementally (SSE etc.).
+        `body_iter` (an iterable of bytes) streams a large upload without buffering it."""
         headers = list(headers)
         if json_body is not None:
             body = json.dumps(json_body).encode()
             headers.append(("content-type", "application/json"))
+        big = body_iter is not None or len(body) > UPLOAD_THRESHOLD
         for attempt in (0, 1):
             mux = self._session()
-            blob, ctr = _mux_request(mux, method, path, headers, body)
-            status, chunks = self.io.post_stream(self.base + REQ_PATH, blob)
-            if status == 401 and attempt == 0:  # server forgot us (restart/expiry)
+            if big:
+                ctr = mux.next_ctr()
+                payload = _upload_frames(mux, ctr, method, path, headers,
+                                         body_iter if body_iter is not None else [body])
+            else:
+                payload, ctr = _mux_request(mux, method, path, headers, body)
+            status, chunks = self.io.post_stream(self.base + REQ_PATH, payload)
+            if status == 401 and attempt == 0 and body_iter is None:  # server forgot us
                 with self._lock:
                     self._mux = None
                 continue
             break
         if status != 200:
             raise VerificationError(f"server refused the secure request (HTTP {status})")
-        records = _records(chunks, mux.reader(ctr))
+        reader = mux.reader(ctr)
+        records = _records(chunks, reader)
         head = json.loads(next(records))
-        return StreamResponse(head["s"], head["h"], records)
+        return StreamResponse(head["s"], head["h"], records, reader)
 
     def request(self, method: str, path: str, *, json_body=None, body: bytes = b"",
-                headers=()) -> Response:
+                headers=(), body_iter=None) -> Response:
         if not self.stateless:
-            return self.stream(method, path, json_body=json_body, body=body, headers=headers).read()
+            return self.stream(method, path, json_body=json_body, body=body, headers=headers,
+                               body_iter=body_iter).read()
         headers = list(headers)
         if json_body is not None:
             body = json.dumps(json_body).encode()
@@ -275,20 +323,29 @@ if httpx:
                 return self._mux
 
         def handle_request(self, request: httpx.Request) -> httpx.Response:
-            body = request.read()
+            streamed = not isinstance(request.stream, httpx.ByteStream)
+            body = b"" if streamed else request.read()
             if self.stateless:
+                body = request.read()
                 blob, rid = self._core.prepare(request.method, _target(request.url),
                                                request.headers.multi_items(), body)
                 r = self._inner.handle_request(_wrap(request, ENDPOINT, blob))
                 r.read()
                 res = self._core.finish(r.status_code, r.content, rid)
                 return httpx.Response(res.status, headers=res.headers, content=res.body)
+            big = streamed or len(body) > UPLOAD_THRESHOLD
             for attempt in (0, 1):
                 mux = self._session(request)
-                blob, ctr = _mux_request(mux, request.method, _target(request.url),
-                                         request.headers.multi_items(), body)
+                if big:
+                    ctr = mux.next_ctr()
+                    blob = _upload_frames(mux, ctr, request.method, _target(request.url),
+                                          request.headers.multi_items(),
+                                          request.stream if streamed else [body])
+                else:
+                    blob, ctr = _mux_request(mux, request.method, _target(request.url),
+                                             request.headers.multi_items(), body)
                 r = self._inner.handle_request(_wrap(request, REQ_PATH, blob))
-                if r.status_code == 401 and attempt == 0:
+                if r.status_code == 401 and attempt == 0 and not streamed:
                     r.read(); r.close()
                     with self._lock:
                         self._mux = None
@@ -297,9 +354,11 @@ if httpx:
             if r.status_code != 200:
                 r.read(); r.close()
                 raise VerificationError(f"server refused the secure request (HTTP {r.status_code})")
-            records = _records(r.stream, mux.reader(ctr))
+            reader = mux.reader(ctr)
+            records = _records(r.stream, reader)
             head = json.loads(next(records))
-            return httpx.Response(head["s"], headers=head["h"], stream=_SyncStream(records, r))
+            return httpx.Response(head["s"], headers=head["h"], stream=_SyncStream(records, r),
+                                  extensions={"qpc_reader": reader})
 
     class AsyncQPCTransport(httpx.AsyncBaseTransport):
         """Async httpx transport with the same properties, plus WebSocket sessions (see qpc.ws)."""
@@ -325,8 +384,10 @@ if httpx:
                 return self._mux
 
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            body = await request.aread()
+            streamed = not isinstance(request.stream, httpx.ByteStream)
+            body = b"" if streamed else await request.aread()
             if self.stateless:
+                body = await request.aread()
                 blob, rid = await asyncio.to_thread(
                     self._core.prepare, request.method, _target(request.url),
                     request.headers.multi_items(), body)
@@ -334,12 +395,25 @@ if httpx:
                 await r.aread()
                 res = await asyncio.to_thread(self._core.finish, r.status_code, r.content, rid)
                 return httpx.Response(res.status, headers=res.headers, content=res.body)
+            big = streamed or len(body) > UPLOAD_THRESHOLD
             for attempt in (0, 1):
                 mux = await self.ensure_mux(request)
-                blob, ctr = _mux_request(mux, request.method, _target(request.url),
-                                         request.headers.multi_items(), body)
+                if big:
+                    ctr = mux.next_ctr()
+                    src = request.stream
+                    if not streamed:
+                        async def _one():
+                            yield body
+                        src = _one()
+                    elif not hasattr(src, "__aiter__"):  # sync iterator body on an async client
+                        raise QPCError("use an async iterable as the request body")
+                    blob = _aupload_frames(mux, ctr, request.method, _target(request.url),
+                                           request.headers.multi_items(), src)
+                else:
+                    blob, ctr = _mux_request(mux, request.method, _target(request.url),
+                                             request.headers.multi_items(), body)
                 r = await self._inner.handle_async_request(_wrap(request, REQ_PATH, blob))
-                if r.status_code == 401 and attempt == 0:
+                if r.status_code == 401 and attempt == 0 and not streamed:
                     await r.aread(); await r.aclose()
                     async with self._lock:
                         self._mux = None
@@ -348,6 +422,14 @@ if httpx:
             if r.status_code != 200:
                 await r.aread(); await r.aclose()
                 raise VerificationError(f"server refused the secure request (HTTP {r.status_code})")
-            records = _arecords(r, mux.reader(ctr))
+            reader = mux.reader(ctr)
+            records = _arecords(r, reader)
             head = json.loads(await records.__anext__())
-            return httpx.Response(head["s"], headers=head["h"], stream=_AsyncStream(records, r))
+            return httpx.Response(head["s"], headers=head["h"], stream=_AsyncStream(records, r),
+                                  extensions={"qpc_reader": reader})
+
+
+def trailers(response) -> list | None:
+    """HTTP trailers of an httpx response made through a QPC transport (after reading the body)."""
+    rd = response.extensions.get("qpc_reader")
+    return rd.trailers if rd else None
