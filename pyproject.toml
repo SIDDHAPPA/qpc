@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qpc"
+version = "0.1.0"
+description = "Plug-and-play post-quantum (hybrid) cryptography for AI agents and services"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = ["cryptography>=42", "kyber-py>=1.0", "dilithium-py>=1.0"]
+
+[project.optional-dependencies]
+dev = ["pytest", "httpx>=0.27", "starlette"]
+oqs = ["liboqs-python>=0.12"]
+http = ["httpx>=0.27"]
+
+[project.scripts]
+qpc = "qpc.cli:main"
+
+[tool.setuptools]
+packages = ["qpc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

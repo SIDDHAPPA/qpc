@@ -1,2 +1,96 @@
-# qpc
-quantum-security
+# QPC: plug-and-play post-quantum cryptography for AI agents
+
+Hybrid post-quantum security behind a tiny API. Every secret is protected by
+**both** a classical and a post-quantum primitive, so it stays safe if either one is broken.
+
+| Purpose | Classical | Post-quantum (NIST) | Combined as |
+|---|---|---|---|
+| Key exchange | X25519 | ML-KEM-768 (FIPS 203) | HKDF over both secrets + both public inputs/ciphertexts |
+| Signatures | Ed25519 | ML-DSA-65 (FIPS 204) | both must verify |
+| Data | AES-256-GCM | (256-bit key already quantum-resistant) | AEAD |
+
+## Install and use
+
+```bash
+pip install -e .        # pure Python, no native libraries
+qpc selftest
+```
+
+```python
+from qpc import Agent
+
+alice, bob = Agent("alice"), Agent("bob")     # keys auto-created in ~/.qpc
+alice.add_peer("bob", bob.card)               # pin each other's public card
+bob.add_peer("alice", alice.card)
+
+blob = alice.seal("bob", {"task": "summarise"})   # encrypted + signed + replay-safe
+msg = bob.open(blob)                              # raises on any tampering
+print(msg.json(), msg.sender.fingerprint)
+```
+
+Live forward-secret channel:
+
+```python
+srv = await bob.serve(handler, port=9000)
+conn = await alice.connect("127.0.0.1", 9000, server="bob")
+await conn.send(b"hi"); print(await conn.recv())
+```
+
+CLI: `qpc init`, `qpc card`, `qpc trust <name> <card>`, `qpc seal <name>`, `qpc open`.
+
+## Backends
+
+| Backend | Speed (ML-DSA sign) | Notes |
+|---|---|---|
+| `liboqs` (auto-used when installed) | ~0.1 ms | C implementation, the recommended production path |
+| pure Python (fallback) | ~31 ms | zero native deps, not constant-time |
+
+```bash
+brew install liboqs            # or build liboqs from source on Linux
+pip install -e ".[oqs]"
+qpc selftest                   # prints the active backend
+```
+
+`QPC_BACKEND=auto|oqs|python` forces a choice (`oqs` fails loudly if unavailable).
+`auto` never downloads or compiles anything. Both backends use the standard FIPS 203/204 key formats and interoperate (tested both ways).
+
+## Middleware: protect an HTTP app or MCP server
+
+```python
+# server: wrap any ASGI app (FastAPI, Starlette, MCP streamable-http ...)
+from qpc import Agent
+from qpc.asgi import QPCMiddleware
+srv = Agent("server", strict=True)          # strict = only pinned clients
+srv.add_peer("alice", ALICE_CARD)
+app = QPCMiddleware(app, srv)               # plaintext requests now get HTTP 426
+# handlers can read the verified caller from the `x-qpc-peer` header (fingerprint)
+
+# client: any httpx-based SDK, unchanged
+import httpx
+from qpc.http import AsyncQPCTransport      # or QPCTransport for sync
+client = httpx.AsyncClient(transport=AsyncQPCTransport(alice, SERVER_CARD))
+```
+
+Stdlib-only client: `SecureHTTPClient("https://host", alice, server=SERVER_CARD).post("/x", json_body={...})`.
+MCP example (official SDK, `mcp<2`): [examples/mcp_over_qpc.py](examples/mcp_over_qpc.py).
+Each request/response pair is a sealed, signed, replay-protected envelope; responses are bound to their request.
+Limits: SSE/streamed responses are buffered; WebSockets are refused; per-request cost is higher than TLS
+(no session reuse yet) because each request carries a full signature. Use alongside TLS, not instead of it, for network hygiene.
+
+## What you get
+
+- **Sealed messages** (store-and-forward): encrypted to the recipient, signed by the sender,
+  bound to the recipient, expiring, replay-protected.
+- **Channels**: mutual authentication, ephemeral keys (forward secrecy), ordered records.
+- **Trust**: pinned identities, optional TOFU, and a hard `KeyChanged` error if a known peer's key changes.
+- **Key files**: mode 0600, optional scrypt + AES-GCM passphrase encryption.
+
+## Honest limitations (read before production)
+
+- Not independently audited; the handshake design needs formal review.
+- Without liboqs, ML-KEM/ML-DSA fall back to pure-Python libraries that are **not constant-time** and slow. Use the liboqs backend in production.
+- liboqs itself is a research-grade project and not formally audited either; check its release notes for your version.
+- Python can't reliably zero secrets in memory.
+- "Plug in and it protects the system" holds only for traffic and messages that go through QPC.
+  It does not secure your OS, prompts, or tools, and it won't retrofit existing TLS or SSH.
+  Natural next steps: ASGI/MCP middleware, a TLS hybrid-group config guide, and a liboqs backend.

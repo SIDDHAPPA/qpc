@@ -1,0 +1,122 @@
+"""Interactive forward-secret channel (transport-agnostic).
+
+1. Client -> Server  ClientHello: client identity, EPHEMERAL hybrid KEM key,
+                     nonce, timestamp, expected server fingerprint; signed.
+2. Server -> Client  ServerHello: server identity, KEM ciphertext, nonce;
+                     signature over the whole transcript.
+Both sides derive directional AES-256-GCM keys from the KEM secret and the
+transcript hash. Ephemeral keys are discarded, so recorded traffic cannot be
+decrypted later even if long-term keys leak (forward secrecy)."""
+from __future__ import annotations
+
+import hashlib
+import os
+import time
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from . import kem, sig
+from ._wire import WireError, pack, unpack
+from .errors import QPCError, UntrustedPeer, VerificationError
+from .identity import Identity, PublicIdentity
+from .trust import TrustStore
+
+CH_CTX, SH_CTX = b"qpc-client-hello-v1", b"qpc-server-hello-v1"
+SKEW = 60
+MAX_RECORDS = 2**32
+
+
+class Session:
+    """Established channel: ordered, authenticated, encrypted records."""
+
+    def __init__(self, send_key: bytes, recv_key: bytes, peer: PublicIdentity):
+        self.peer = peer
+        self._send, self._recv = AESGCM(send_key), AESGCM(recv_key)
+        self._sn = self._rn = 0
+
+    def seal(self, data: bytes, aad: bytes = b"") -> bytes:
+        if self._sn >= MAX_RECORDS:
+            raise QPCError("session exhausted; reconnect")
+        ctr = self._sn.to_bytes(8, "big")
+        self._sn += 1
+        return ctr + self._send.encrypt(b"\0\0\0\0" + ctr, data, aad)
+
+    def open(self, record: bytes, aad: bytes = b"") -> bytes:
+        if len(record) < 8 + 16:
+            raise VerificationError("short record")
+        ctr = record[:8]
+        if int.from_bytes(ctr, "big") != self._rn:
+            raise VerificationError("record out of order, replayed or dropped")
+        try:
+            pt = self._recv.decrypt(b"\0\0\0\0" + ctr, record[8:], aad)
+        except Exception as e:
+            raise VerificationError("record failed authentication") from e
+        self._rn += 1
+        return pt
+
+
+def _keys(ss: bytes, ch: bytes, sh_body: bytes) -> tuple[bytes, bytes]:
+    h = hashlib.sha256(ch + sh_body).digest()
+    okm = HKDF(hashes.SHA256(), 64, salt=h, info=b"qpc-session-v1").derive(ss)
+    return okm[:32], okm[32:]  # client->server, server->client
+
+
+class ClientHandshake:
+    def __init__(self, me: Identity, trust: TrustStore, server_name: str | None = None,
+                 expected_server: PublicIdentity | None = None):
+        self.me, self.trust, self.server_name = me, trust, server_name
+        self.expected = expected_server
+        self._pk, self._sk = kem.keygen()
+        self._hello = b""
+
+    def hello(self) -> bytes:
+        efp = bytes.fromhex(self.expected.fingerprint) if self.expected else b""
+        body = pack(b"QPCH1", self.me.public.to_bytes(), self._pk, os.urandom(32),
+                    int(time.time()).to_bytes(8, "big"), efp)
+        self._hello = pack(body, self.me.sign(body, CH_CTX))
+        return self._hello
+
+    def finish(self, server_hello: bytes) -> Session:
+        try:
+            body, signature = unpack(server_hello, 2)
+            magic, spub, ct = unpack(body, 3)
+            server = PublicIdentity.from_bytes(spub)
+        except (WireError, ValueError) as e:
+            raise VerificationError("malformed server hello") from e
+        if magic != b"QPCS1":
+            raise VerificationError("bad server hello")
+        if self.expected and server.fingerprint != self.expected.fingerprint:
+            raise UntrustedPeer("server identity differs from the expected one")
+        if not sig.verify(server.sig_pk, self._hello + body, signature, SH_CTX):
+            raise VerificationError("bad server signature")
+        self.trust.check(server, self.server_name)
+        ss = kem.decaps(self._sk, ct, hashlib.sha256(self._hello).digest())
+        self._sk = b""  # drop ephemeral secret reference
+        c2s, s2c = _keys(ss, self._hello, body)
+        return Session(c2s, s2c, server)
+
+
+def server_accept(me: Identity, trust: TrustStore, client_hello: bytes,
+                  client_name: str | None = None) -> tuple[bytes, Session]:
+    try:
+        body, signature = unpack(client_hello, 2)
+        magic, cpub, epk, _nonce, ts, efp = unpack(body, 6)
+        client = PublicIdentity.from_bytes(cpub)
+    except (WireError, ValueError) as e:
+        raise VerificationError("malformed client hello") from e
+    if magic != b"QPCH1" or len(epk) != kem.PK_LEN:
+        raise VerificationError("bad client hello")
+    if abs(time.time() - int.from_bytes(ts, "big")) > SKEW:
+        raise VerificationError("client hello is stale")
+    if efp and efp.hex() != me.fingerprint:
+        raise VerificationError("client hello addressed to a different server")
+    if not sig.verify(client.sig_pk, body, signature, CH_CTX):
+        raise VerificationError("bad client signature")
+    trust.check(client, client_name)
+    ct, ss = kem.encaps(epk, hashlib.sha256(client_hello).digest())
+    sh_body = pack(b"QPCS1", me.public.to_bytes(), ct)
+    reply = pack(sh_body, me.sign(client_hello + sh_body, SH_CTX))
+    c2s, s2c = _keys(ss, client_hello, sh_body)
+    return reply, Session(s2c, c2s, client)
